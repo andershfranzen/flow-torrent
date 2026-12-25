@@ -280,6 +280,14 @@ impl RowState {
     }
 }
 
+// Pending lookups share the footer with the last rendered transfer list.
+#[derive(Clone, Copy, Default)]
+pub(super) struct TransferCounts {
+    count: usize,
+    visible: usize,
+    peers: u32,
+}
+
 #[derive(Default)]
 struct Totals {
     active: usize,
@@ -513,22 +521,35 @@ impl App {
             total,
             ..
         } = *totals;
-        let pending = self.pending.borrow().len();
         self.list.set_visible(visible > 0);
-        self.empty.set_visible(visible == 0 && pending == 0);
         self.metrics[2].set_label(&format!("{active} active"));
         self.metrics[3].set_label(&size(done));
         self.notes[0].set_label(&format!("{downloading} downloading"));
         self.notes[1].set_label(&format!("{seed} seeding"));
+        self.notes[3].set_label(&format!("of {} selected", size(total)));
+        self.gauges[0].update(active as f64 / count.max(1) as f64);
+        self.gauges[1].update(done as f64 / total.max(1) as f64);
+        self.transfer_counts.set(TransferCounts {
+            count,
+            visible,
+            peers,
+        });
+        self.update_lookup_summary(queued);
+    }
 
+    pub(super) fn update_lookup_summary(&self, queued: usize) {
+        let TransferCounts {
+            count,
+            visible,
+            peers,
+        } = self.transfer_counts.get();
+        let pending = self.pending.borrow().len();
+        self.empty.set_visible(visible == 0 && pending == 0);
         self.notes[2].set_label(&if pending == 0 {
             format!("{queued} queued  ·  {count} total")
         } else {
             format!("{queued} queued  ·  {pending} pending")
         });
-        self.notes[3].set_label(&format!("of {} selected", size(total)));
-        self.gauges[0].update(active as f64 / count.max(1) as f64);
-        self.gauges[1].update(done as f64 / total.max(1) as f64);
         let peer_label = if peers == 1 { "peer" } else { "peers" };
         let count = count + pending;
         let visible = visible + pending;

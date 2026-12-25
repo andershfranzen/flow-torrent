@@ -72,7 +72,7 @@ impl App {
             Horizontal
         });
         self.lookups.prepend(&block);
-        self.refresh(false);
+        self.update_lookup_summary(self.cfg.borrow().queue.len());
         fade(&block);
         let started = std::time::Instant::now();
         let session = self.session.clone();
@@ -93,7 +93,7 @@ impl App {
             let weak = block.downgrade();
             let abort = task.abort_handle();
             let active = active.clone();
-            move |tick| {
+            move |added| {
                 active.set(false);
                 abort.abort();
                 if let Some(row) = weak.upgrade()
@@ -101,7 +101,11 @@ impl App {
                 {
                     app.lookups.remove(&row);
                     app.pending.borrow_mut().remove(&key);
-                    app.refresh(tick);
+                    if added {
+                        app.refresh(true);
+                    } else {
+                        app.update_lookup_summary(app.cfg.borrow().queue.len());
+                    }
                 }
             }
         });
