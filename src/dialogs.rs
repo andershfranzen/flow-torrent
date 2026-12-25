@@ -545,12 +545,7 @@ impl App {
             let cfg = a.cfg.borrow();
             let queue = !paused.is_active()
                 && cfg.slots > 0
-                && (!cfg.queue.is_empty()
-                    || a.session.with_torrents(|jobs| {
-                        jobs.filter(|(_, h)| !h.is_paused() && !summary_stats(h).finished)
-                            .nth(cfg.slots - 1)
-                            .is_some()
-                    }));
+                && (!cfg.queue.is_empty() || !cfg.has_slot(&a.session));
             let a = a.clone();
             let tag = tag.text().trim().to_string();
             submit(
@@ -979,6 +974,7 @@ impl App {
             }) {
                 a.apply_limits();
                 a.monitor();
+                a.refresh(false);
                 a.notify("Settings saved");
                 w.close()
             }

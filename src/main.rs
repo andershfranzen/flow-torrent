@@ -110,6 +110,7 @@ struct App {
     footer: Label,
     monitor: RefCell<Option<gio::FileMonitor>>,
     busy: Cell<bool>,
+    starting: Cell<Option<usize>>,
 }
 impl App {
     fn notify(self: &Ui, text: &str) {
@@ -221,7 +222,12 @@ impl App {
     fn toggle(self: &Ui, h: Job) {
         let key = h.info_hash().as_string();
         if self.cfg.borrow().queue.contains(&key) {
-            self.change(|c| c.queue.retain(|k| k != &key));
+            if !self.change(|c| c.queue.retain(|k| k != &key)) {
+                return;
+            }
+            if self.starting.get() == Some(h.id()) {
+                self.starting.set(None);
+            }
             self.notify("Removed from queue");
             self.refresh(false);
             return;
@@ -422,6 +428,7 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
         footer,
         monitor: Default::default(),
         busy: Cell::new(false),
+        starting: Cell::new(None),
     });
     let first = gtk::ToggleButton::with_label("All");
     let mut tab_buttons = Vec::with_capacity(choices.len());
@@ -499,6 +506,9 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
         let b = button(name, move || {
             if !app.change(|c| c.queue.clear()) {
                 return;
+            }
+            if pause {
+                app.starting.set(None);
             }
             let s = app.session.clone();
             work(

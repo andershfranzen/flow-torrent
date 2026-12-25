@@ -101,6 +101,23 @@ impl Config {
         f.persist(dir.join("settings.json"))?;
         Ok(())
     }
+    pub fn has_slot(&self, session: &Session) -> bool {
+        self.slots == 0
+            || session.with_torrents(|jobs| {
+                jobs.filter(|(_, h)| {
+                    !h.is_paused()
+                        && h.with_state(|state| match state {
+                            ManagedTorrentState::Initializing(_) => true,
+                            ManagedTorrentState::Live(live) => {
+                                !live.get_hns().is_some_and(|p| p.finished())
+                            }
+                            _ => false,
+                        })
+                })
+                .nth(self.slots - 1)
+                .is_none()
+            })
+    }
     pub fn limits(&self) -> LimitsConfig {
         self.limits_at(gtk::glib::DateTime::now_local().map_or(0, |t| t.hour() as u8))
     }

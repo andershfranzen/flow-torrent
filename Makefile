@@ -1,6 +1,6 @@
 PREFIX ?= $(HOME)/.local
 
-.PHONY: build test gui-test perf-test install
+.PHONY: build test gui-test queue-test perf-test install
 build:
 	cargo build --locked --release
 
@@ -10,9 +10,11 @@ test:
 	cargo fmt --check
 	desktop-file-validate share/flow.desktop
 
+gui-test: queue-test
 gui-test: GTK_TEST = dashboard
+queue-test: GTK_TEST = queue_dispatch
 perf-test: GTK_TEST = transfer_list_benchmark
-gui-test perf-test:
+gui-test queue-test perf-test:
 	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	GTK_A11Y=none GSK_RENDERER=cairo GDK_BACKEND=x11 XDG_DATA_HOME="$$tmp" \
 	dbus-run-session -- xvfb-run -a -s '-screen 0 1240x850x24' \
