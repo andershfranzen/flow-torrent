@@ -2,6 +2,16 @@ use super::*;
 use librqbit::{ListenerOptions, SessionOptions};
 use std::fs;
 
+fn load_style() {
+    let css = gtk::CssProvider::new();
+    css.load_from_string(include_str!("style.css"));
+    gtk::style_context_add_provider_for_display(
+        &gdk::Display::default().unwrap(),
+        &css,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+}
+
 #[test]
 #[ignore = "Run under Xvfb with a private XDG_DATA_HOME"]
 fn dashboard() -> Result<()> {
@@ -100,13 +110,7 @@ fn dashboard() -> Result<()> {
         .application_id("io.flowtorrent.Test")
         .build();
     app.register(gio::Cancellable::NONE)?;
-    let css = gtk::CssProvider::new();
-    css.load_from_string(include_str!("style.css"));
-    gtk::style_context_add_provider_for_display(
-        &gdk::Display::default().unwrap(),
-        &css,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
+    load_style();
     let win = gtk::ApplicationWindow::builder()
         .application(&app)
         .title("Flow")
@@ -655,10 +659,13 @@ fn transfer_list_benchmark() -> Result<()> {
             ..Default::default()
         },
     ))?;
-    const COUNT: usize = 250;
+    let count = std::env::var("FLOW_PERF_ROWS").map_or(Ok(250), |s| s.parse::<usize>())?;
+    let mut matching = 0;
     rt.block_on(async {
-        for i in 0..COUNT {
-            let path = tmp.path().join(format!("Sample {i:03}"));
+        for i in 0..count {
+            let name = format!("Sample {i:03}");
+            matching += usize::from(name.starts_with("Sample 12"));
+            let path = tmp.path().join(name);
             fs::write(&path, i.to_le_bytes())?;
             let meta = path.with_extension("torrent");
             create(path, meta.clone(), vec![]).await?;
@@ -673,6 +680,7 @@ fn transfer_list_benchmark() -> Result<()> {
         .application_id("io.flowtorrent.Benchmark")
         .build();
     app.register(gio::Cancellable::NONE)?;
+    load_style();
     let win = gtk::ApplicationWindow::builder()
         .application(&app)
         .default_width(1140)
@@ -681,11 +689,46 @@ fn transfer_list_benchmark() -> Result<()> {
     let start = Instant::now();
     let a = build(&win, s, cfg);
     eprintln!(
-        "{COUNT} queued transfers, build and present: {:?}",
+        "{count} queued transfers, build and present: {:?}",
         start.elapsed()
     );
-    assert_eq!(a.rows.borrow().len(), COUNT);
-    for (query, expected) in [("", COUNT), ("sample 12", 10), ("no matches", 0)] {
+    assert_eq!(a.rows.borrow().len(), count);
+    // Keep the queue paused while GTK processes the width-dependent refresh
+    // scheduled after layout. The first paint alone misses that work.
+    a.busy.set(true);
+    let frame = || {
+        let clock = win.frame_clock().unwrap();
+        let event_loop = glib::MainLoop::new(None, false);
+        let done = event_loop.clone();
+        let signal = clock.connect_after_paint(move |_| done.quit());
+        win.queue_draw();
+        event_loop.run();
+        clock.disconnect(signal);
+    };
+    frame();
+    eprintln!("first paint: {:?}", start.elapsed());
+    for _ in 0..15 {
+        frame();
+    }
+    eprintln!("after 15 more frames: {:?}", start.elapsed());
+    assert!(a.rows.borrow().values().all(|r| r.base.is_mapped()));
+    assert!(!transfers::brief(win.width()));
+
+    // Change every mapped subtitle without changing any transfer state.
+    let keys = a.cfg.borrow().queue.clone();
+    for key in keys {
+        a.cfg.borrow_mut().tags.insert(key, "Changed".into());
+    }
+    let changed = Instant::now();
+    a.refresh(false);
+    let refresh = changed.elapsed();
+    frame();
+    eprintln!(
+        "mapped tag change: {refresh:?}, through paint: {:?}",
+        changed.elapsed()
+    );
+    a.cfg.borrow_mut().tags.clear();
+    for (query, expected) in [("", count), ("sample 12", matching), ("no matches", 0)] {
         a.query.set_text(query);
         a.refresh(false);
         assert_eq!(
