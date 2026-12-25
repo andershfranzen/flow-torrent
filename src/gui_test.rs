@@ -425,7 +425,7 @@ fn dashboard() -> Result<()> {
     ))?;
     rt.block_on(seed.wait_until_initialized())?;
     let bare = magnet(&seed);
-    a.lookup(bare.clone())?;
+    a.lookup(bare.clone(), false)?;
     pump(300);
     let action = || {
         a.lookups
@@ -451,14 +451,10 @@ fn dashboard() -> Result<()> {
         .emit_clicked();
     assert!(a.pending.borrow().is_empty());
     let link = format!("{}&x.pe={}", bare, peer.listen_addr().unwrap());
-    a.lookup(link.clone())?;
-    a.lookup(link)?;
+    a.lookup(link.clone(), true)?;
+    a.lookup(link.clone(), true)?;
     assert_eq!(a.pending.borrow().len(), 1);
     pump(950);
-    assert_eq!(action().label().as_deref(), Some("Review files"));
-    capture("magnet-ready", 1100, 720);
-    action().emit_clicked();
-    pump(200);
     assert!(a.pending.borrow().is_empty());
     let review = gtk::Window::list_toplevels()
         .into_iter()
@@ -467,6 +463,58 @@ fn dashboard() -> Result<()> {
         .unwrap();
     assert_eq!(review.title().as_deref(), Some("Review transfer"));
     review.close();
+    pump(100);
+    let output = root.join("client").join("Local magnet test");
+    fs::write(&output, b"Existing data")?;
+    WidgetExt::clipboard(&win).set_text(&format!("  {link}  "));
+    a.paste_transfer();
+    for _ in 0..50 {
+        pump(100);
+        if a.lookups.first_child().is_some() && action().label().as_deref() == Some("Review files")
+        {
+            break;
+        }
+    }
+    assert_eq!(action().label().as_deref(), Some("Review files"));
+    assert_eq!(fs::read(&output)?, b"Existing data");
+    a.lookups
+        .first_child()
+        .unwrap()
+        .last_child()
+        .unwrap()
+        .last_child()
+        .unwrap()
+        .downcast::<Button>()
+        .unwrap()
+        .emit_clicked();
+    assert!(a.pending.borrow().is_empty());
+    fs::remove_file(&output)?;
+    a.paste_transfer();
+    for _ in 0..80 {
+        pump(100);
+        if fs::read(&output).is_ok_and(|bytes| bytes == b"Metadata discovery") {
+            break;
+        }
+    }
+    assert!(a.pending.borrow().is_empty());
+    assert_eq!(fs::read(output)?, b"Metadata discovery");
+    assert_eq!(
+        jobs(&s)
+            .iter()
+            .filter(|j| j.info_hash() == seed.info_hash())
+            .count(),
+        1
+    );
+    assert!(a.cfg.borrow().queue.is_empty());
+    assert!(
+        !gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|obj| obj.downcast::<Window>().ok())
+            .any(|w| w.is_visible() && w.is_modal())
+    );
+    a.refresh(false);
+    pump(1500);
+    capture("magnet-ready", 1100, 720);
     win.close();
     Ok(())
 }

@@ -28,7 +28,7 @@ flow --help
 | --- | --- |
 | Ctrl+O | Choose a torrent file |
 | Ctrl+N | Add a link, hash or path |
-| Ctrl+V | Review a pasted link when focus is outside a text field |
+| Ctrl+V | Add a magnet or hash immediately when focus is outside a text field |
 | Ctrl+F | Find a transfer by name, tag or hash |
 | Space | Pause or resume the selected transfer |
 | Enter | Show details for the selected transfer |
@@ -40,7 +40,8 @@ Click a row to select it. Double-click to inspect files, peers and trackers. Rig
 
 ## Transfer behavior
 
-- Add local torrent files, HTTP(S) torrent URLs, v1 magnets or 40-character hexadecimal hashes. A metadata preview lets you choose files, a destination, a tag and whether to start paused. Resolving a magnet contacts the network before review.
+- Add local torrent files, HTTP(S) torrent URLs, v1 magnets or 40-character hexadecimal hashes. Pasting a magnet or hash with Ctrl+V starts discovery immediately. Flow automatically adds it to the download queue once the file list is verified, using the configured folder and any file selection in the link.
+- For a custom destination, tags, file selection or a paused start, use Ctrl+N and enable **Choose files and destination before starting**. Externally opened magnets, torrent files and torrent URLs still open a review dialog.
 - Existing files require explicit opt-in to recheck and replace mismatched data. Removal keeps files by default. The separate delete option applies to all files in the torrent.
 - The download slot limit queues new jobs. Explicit resume can override it. Use Queue first in the details window to prioritize a waiting job. The paused filter also includes queued jobs.
 - Limits apply globally in KiB/s. Zero means unlimited. Nonzero limits below 16 KiB/s round up to one protocol block. The daily alternate schedule uses local whole hours and supports crossing midnight.
@@ -50,18 +51,16 @@ Click a row to select it. Double-click to inspect files, peers and trackers. Rig
 
 ## Magnet discovery
 
-Flow looks up the file list in the background. The initial name comes from the magnet. The DHT count shows responsive nodes out of all known nodes. These nodes help locate peers and may have no files themselves. During lookup, Flow reports replies for the specific magnet and the number of unique peer addresses returned by DHT. A peer still needs to supply a file list that matches the magnet hash. Once verified, Flow shows the address count from all discovery sources. The footer counts active peer connections for added transfers, so it can still show zero during review.
+Flow looks up the file list in the background. The initial name comes from the magnet. The DHT count shows responsive nodes out of all known nodes. These nodes help locate peers and may have no files themselves. During lookup, Flow reports replies for the specific magnet and the number of unique peer addresses returned by DHT. A peer still needs to supply a file list that matches the magnet hash. Once verified, Flow shows the address count from all discovery sources. The footer counts active peer connections for added transfers, so it can still show zero during discovery.
 
 For a public magnet with no tracker, **Try public tracker…** lets you retry through OpenTrackr. Confirming shares your IP address and the torrent’s info hash with OpenTrackr. Flow keeps using that tracker if you add the transfer. Skip this option for private torrents. Flow never adds a public tracker automatically.
 
-If no peer returns metadata in two minutes, retry, edit the link to supply a trusted tracker, or open a torrent file from the publisher. Direct peer hints in the link are supported. Pending lookups are temporary until you review the files and confirm the transfer.
+If no peer returns metadata in two minutes, retry, edit the link to supply a trusted tracker, or open a torrent file from the publisher. Direct peer hints in the link are supported. You can cancel a pending lookup. Unresolved links are temporary until the transfer is added.
 
 ![Trackerless lookup](screenshots/discovery.png)
-![Verified Arch Linux file list after tracker retry](screenshots/tracker-result.png)
+![A pasted magnet added automatically to the transfer list](screenshots/magnet-ready.png)
 
 Flow discards repeatedly failed contacts on startup, paces DHT queries and follows nearby referrals. If discovery stalls, Flow requests fresh contacts from the configured DHT bootstrap servers and retries with a backoff. This does not add a tracker. The local [DHT engine patch](vendor/librqbit-dht/README.md) describes the limits.
-
-![Verified file list from DHT alone](screenshots/dht-result.png)
 
 The standalone `cargo run --release --example discovery` diagnostic contacts the public DHT bootstrap nodes for 15 seconds without looking up any torrent. The desktop client caches its routing table locally for subsequent starts.
 

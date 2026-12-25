@@ -16,7 +16,7 @@ fn with_public_tracker(source: &str) -> Result<String> {
 /// Each lookup owns its cancellation handle. Closing or editing the row drops
 /// the metadata request without interrupting the rest of the session.
 impl App {
-    pub fn lookup(self: &Ui, source: String) -> Result<()> {
+    pub fn lookup(self: &Ui, source: String, review: bool) -> Result<()> {
         let magnet = Magnet::parse(&source)?;
         let hash = magnet
             .as_id20()
@@ -123,14 +123,14 @@ impl App {
         extra.connect_clicked(move|_|{
             let confirm=gtk::AlertDialog::builder()
                 .message("Share this info hash with OpenTrackr?")
-                .detail("The public tracker at tracker.opentrackr.org will see your IP address and this torrent’s info hash. If you add the transfer, Flow will keep using this tracker. Only use this for public torrents.")
+                .detail("The public tracker at tracker.opentrackr.org will see your IP address and this torrent’s info hash. Flow will keep using this tracker for the transfer. Only use this for public torrents.")
                 .cancel_button(0).default_button(0).build();
             confirm.set_buttons(&["Cancel","Use tracker"]);
             let app=app.clone();let original=original.clone();let dismiss=dismiss.clone();let resolved=resolved.clone();
             glib::spawn_future_local(async move{
                 if confirm.choose_future(Some(&app.win)).await==Ok(1) && !resolved.get(){
                     match with_public_tracker(&original){
-                        Ok(link)=>{dismiss();if let Err(e)=app.lookup(link){error(&app.win,e)}},
+                        Ok(link)=>{dismiss();if let Err(e)=app.lookup(link, review){error(&app.win,e)}},
                         Err(e)=>error(&app.win,e)
                     }
                 }
@@ -140,10 +140,11 @@ impl App {
         let app = self.clone();
         let dismiss = close.clone();
         let edit = source.clone();
-        actions.append(&button("Edit link", move || {
+        let edit_button = button("Edit link", move || {
             dismiss();
-            app.edit_source(edit.clone());
-        }));
+            app.source_dialog(edit.clone(), false, review);
+        });
+        actions.append(&edit_button);
         let dismiss = close.clone();
         let cancel = button("Cancel", move || dismiss());
         cancel.add_css_class("flat");
@@ -232,22 +233,52 @@ impl App {
                     ready.set(true);
                     extra.set_visible(false);
                     let meta = Arc::new(meta);
-                    primary.set_label("Review files");
-                    let peers = meta.seen_peers.len();
-                    status.set_label(&format!(
-                        "File list verified  ·  {peers} peer {} found",
-                        if peers == 1 { "address" } else { "addresses" }
-                    ));
-                    let count = meta.info.iter_file_details().count();
-                    note.set_label(&format!(
-                        "{count} {}  ·  {}",
-                        if count == 1 { "file" } else { "files" },
-                        size(meta.info.iter_file_lengths().sum())
-                    ));
-                    primary.connect_clicked(move |_| {
+                    if review {
                         close();
-                        app.review(meta.clone());
-                    });
+                        app.review(meta);
+                        return;
+                    }
+                    // Commit via the same paused queue as watched-folder imports.
+                    // Queue promotion enforces the slot limit even for simultaneous pastes.
+                    primary.set_visible(false);
+                    cancel.set_visible(false);
+                    edit_button.set_visible(false);
+                    status.set_label("Adding transfer…");
+                    let dest = default_destination(app.cfg.borrow().folder.clone(), &meta);
+                    let files = meta
+                        .only_files
+                        .clone()
+                        .unwrap_or_else(|| (0..meta.info.iter_file_details().count()).collect());
+                    let result = tokio::spawn(add(
+                        app.session.clone(),
+                        meta.clone(),
+                        dest,
+                        files,
+                        true,
+                        false,
+                    ))
+                    .await;
+                    match result.map_err(anyhow::Error::from).and_then(|r| r) {
+                        Ok(job) => {
+                            let key = job.info_hash().as_string();
+                            app.change(|cfg| cfg.queue.push(key));
+                            close();
+                            app.refresh(true);
+                        }
+                        Err(e) => {
+                            status.remove_css_class("mint");
+                            status.add_css_class("danger");
+                            status.set_label("Couldn’t add transfer");
+                            note.set_label(&format!("{e:#}"));
+                            cancel.set_visible(true);
+                            primary.set_label("Review files");
+                            primary.set_visible(true);
+                            primary.connect_clicked(move |_| {
+                                close();
+                                app.review(meta.clone());
+                            });
+                        }
+                    }
                 }
                 Err(e) => {
                     status.remove_css_class("mint");
@@ -256,7 +287,7 @@ impl App {
                     note.set_label(&format!("{e:#}"));
                     primary.connect_clicked(move |_| {
                         close();
-                        if let Err(e) = app.lookup(source.clone()) {
+                        if let Err(e) = app.lookup(source.clone(), review) {
                             error(&app.win, e)
                         }
                     });

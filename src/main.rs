@@ -306,7 +306,7 @@ impl App {
             }
             let Some(a) = weak.upgrade() else { return };
             let s = a.session.clone();
-            let mut dest = a.cfg.borrow().folder.clone();
+            let dest = a.cfg.borrow().folder.clone();
             let app = a.clone();
             work(
                 &a.win,
@@ -316,11 +316,7 @@ impl App {
                         return Ok(None);
                     }
                     let count = r.info.iter_file_details().count();
-                    if count > 1
-                        && let Some(part) = r.output_folder.file_name()
-                    {
-                        dest.push(part)
-                    }
+                    let dest = default_destination(dest, &r);
                     add(s, Arc::new(r), dest, (0..count).collect(), true, false)
                         .await
                         .map(Some)
@@ -345,6 +341,14 @@ impl App {
         }
         self.cfg.replace(cfg);
         true
+    }
+    fn paste_transfer(self: &Ui) {
+        let app = self.clone();
+        glib::spawn_future_local(async move {
+            if let Ok(Some(text)) = WidgetExt::clipboard(&app.win).read_text_future().await {
+                app.add_dialog(text.to_string());
+            }
+        });
     }
     fn toggle(self: &Ui, h: Job) {
         let key = h.info_hash().as_string();
@@ -421,6 +425,11 @@ impl App {
             done += st.progress_bytes;
             total += st.total_bytes;
             let paused = h.is_paused();
+            let received = st.live.as_ref().map_or(0, |l| l.snapshot.fetched_bytes);
+            let connecting = st
+                .live
+                .as_ref()
+                .map_or(0, |l| l.snapshot.peer_stats.connecting);
             let state = match st.state {
                 State::Error => "Error",
                 State::Initializing { .. } => "Checking",
@@ -432,7 +441,15 @@ impl App {
                 }
                 State::Live => {
                     active += 1;
-                    "Downloading"
+                    if d > 0 {
+                        "Downloading"
+                    } else if p > 0 {
+                        "Waiting for data"
+                    } else if connecting > 0 {
+                        "Connecting"
+                    } else {
+                        "Finding peers"
+                    }
                 }
             };
             if tick
@@ -481,7 +498,11 @@ impl App {
             } else {
                 row.bar.widget.remove_css_class("seed");
             }
-            row.percent.set_label(&format!("{:.1}%", ratio * 100.));
+            if ratio > 0. && ratio < 0.001 {
+                row.percent.set_label("<0.1%");
+            } else {
+                row.percent.set_label(&format!("{:.1}%", ratio * 100.));
+            }
             row.status.set_tooltip_text(st.error.as_deref());
             row.status.set_label(
                 &queued
@@ -489,6 +510,12 @@ impl App {
                     .unwrap_or_else(|| state.into()),
             );
             row.sub.set_label(&st.error.clone().unwrap_or_else(|| {
+                if st.progress_bytes == 0 && received > 0 && !st.finished {
+                    return format!(
+                        "{} received  ·  Waiting for first verified piece",
+                        size(received)
+                    );
+                }
                 if self.win.width() < 520 || (760..930).contains(&self.win.width()) {
                     return format!("{} of {}", size(st.progress_bytes), size(st.total_bytes));
                 }
@@ -500,6 +527,7 @@ impl App {
                     tag
                 )
             }));
+            row.sub.set_tooltip_text(Some(&row.sub.text()));
             row.speed.set_label(&if paused {
                 "—".into()
             } else if st.finished {
@@ -553,7 +581,16 @@ impl App {
         self.metrics[1].set_label(&format!("{}/s", size(up)));
         self.metrics[2].set_label(&format!("{active} active"));
         self.metrics[3].set_label(&size(done));
-        self.notes[0].set_label(&format!("{active} downloading"));
+        let downloading = all
+            .iter()
+            .filter(|(_, s)| {
+                !s.finished
+                    && s.live
+                        .as_ref()
+                        .is_some_and(|l| l.download_speed.as_bytes() > 0)
+            })
+            .count();
+        self.notes[0].set_label(&format!("{downloading} downloading"));
         self.notes[1].set_label(&format!("{seed} seeding"));
         let pending = self.pending.borrow().len();
         self.notes[2].set_label(&if pending == 0 {
@@ -986,14 +1023,7 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
                     app.query.grab_focus();
                 }
                 gdk::Key::q => app.win.close(),
-                gdk::Key::v => {
-                    let a = app.clone();
-                    glib::spawn_future_local(async move {
-                        if let Ok(Some(t)) = WidgetExt::clipboard(&a.win).read_text_future().await {
-                            a.add_dialog(t.to_string())
-                        }
-                    });
-                }
+                gdk::Key::v => app.paste_transfer(),
                 _ => return glib::Propagation::Proceed,
             }
         } else if let Some(h) = app.selected.get().and_then(|id| app.session.get(id.into())) {
@@ -1125,7 +1155,13 @@ fn main() -> Result<()> {
                         .display()
                         .to_string()
                 };
-                a.add_dialog(src);
+                if is_magnet(src.trim()) {
+                    if let Err(e) = a.lookup(src.trim().to_owned(), true) {
+                        error(&a.win, e);
+                    }
+                } else {
+                    a.add_dialog(src);
+                }
             }
         }
         glib::ExitCode::SUCCESS

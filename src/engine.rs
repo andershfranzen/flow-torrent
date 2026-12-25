@@ -220,6 +220,15 @@ pub async fn inspect(s: Arc<Session>, source: String) -> Result<ListOnlyResponse
         _ => bail!("Already in the transfer list"),
     }
 }
+pub fn default_destination(mut folder: PathBuf, meta: &ListOnlyResponse) -> PathBuf {
+    if meta.info.iter_file_details().count() > 1
+        && let Some(part) = meta.output_folder.file_name()
+    {
+        folder.push(part);
+    }
+    folder
+}
+
 pub async fn add(
     s: Arc<Session>,
     r: Arc<ListOnlyResponse>,

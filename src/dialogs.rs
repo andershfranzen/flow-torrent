@@ -284,17 +284,15 @@ impl App {
     }
     pub fn add_dialog(self: &Ui, src: String) {
         if is_magnet(src.trim()) {
-            if let Err(e) = self.lookup(src.trim().to_owned()) {
+            if let Err(e) = self.lookup(src.trim().to_owned(), false) {
                 error(&self.win, e)
             }
             return;
         }
-        self.source_dialog(src, true)
+        self.source_dialog(src, true, false)
     }
-    pub fn edit_source(self: &Ui, src: String) {
-        self.source_dialog(src, false)
-    }
-    fn source_dialog(self: &Ui, src: String, auto: bool) {
+
+    pub fn source_dialog(self: &Ui, src: String, auto: bool, review: bool) {
         let (w, p) = dialog(self, "Add transfer", 600);
         p.append(&label(
             "Magnet link, info hash, torrent URL or local file",
@@ -319,6 +317,8 @@ impl App {
         let extra = tracker.clone();
         e.connect_changed(move |e| show(e, &extra, &heading));
         let a = self.clone();
+        let preview = check(&p, "Choose files and destination before starting", review);
+        let review_first = preview.clone();
         let entry = e.clone();
         let b = action(&w, &p, "Review files", move |w, b| {
             let a = a.clone();
@@ -343,7 +343,7 @@ impl App {
                     link.query_pairs_mut().append_pair("tr", t);
                     src = link.to_string();
                 }
-                match a.lookup(src) {
+                match a.lookup(src, review_first.is_active()) {
                     Ok(()) => w.close(),
                     Err(e) => error(w, e),
                 }
@@ -353,6 +353,31 @@ impl App {
                 a.review(Arc::new(r))
             });
         });
+        let update = {
+            let b = b.downgrade();
+            let preview = preview.downgrade();
+            move |entry: &Entry| {
+                let (Some(b), Some(preview)) = (b.upgrade(), preview.upgrade()) else {
+                    return;
+                };
+                let magnet = is_magnet(entry.text().trim());
+                preview.set_visible(magnet);
+                b.set_label(if magnet && !preview.is_active() {
+                    "Add transfer"
+                } else {
+                    "Review files"
+                });
+            }
+        };
+        update(&e);
+        let refresh = update.clone();
+        let field = e.downgrade();
+        preview.connect_toggled(move |_| {
+            if let Some(entry) = field.upgrade() {
+                refresh(&entry);
+            }
+        });
+        e.connect_changed(update);
         e.connect_activate({
             let b = b.clone();
             move |_| {
@@ -372,12 +397,7 @@ impl App {
         let t = label(&name, "title");
         clip(&t);
         p.append(&t);
-        let mut path = self.cfg.borrow().folder.clone();
-        if r.info.iter_file_details().count() > 1
-            && let Some(part) = r.output_folder.file_name()
-        {
-            path.push(part)
-        }
+        let path = default_destination(self.cfg.borrow().folder.clone(), &r);
         p.append(&label("Save files in", "dim"));
         let line = panel(false, 6);
         line.add_css_class("adaptive");
@@ -573,13 +593,18 @@ impl App {
         let weak = w.downgrade();
         let refresh = move || {
             let st = job.stats();
+            let activity = st.live.as_ref().map(|live| {
+                let peers = &live.snapshot.peer_stats;
+                format!("{} received this session  ·  {} connected  ·  {} connecting  ·  {} seeders",
+                    size(live.snapshot.fetched_bytes), peers.live, peers.connecting, peers.live_seeders)
+            }).unwrap_or_default();
             status.set_label(&format!(
                 "{} of {}    ·    {} uploaded    ·    {}\n{}",
                 size(st.progress_bytes),
                 size(st.total_bytes),
                 size(st.uploaded_bytes),
                 st.state,
-                st.error.unwrap_or_default()
+                st.error.unwrap_or(activity)
             ));
             let mut lines = vec![];
             if let Some(live) = job.live() {
