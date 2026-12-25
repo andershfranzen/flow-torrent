@@ -762,7 +762,7 @@ impl App {
         let utp = form.switch(
             &network,
             "Allow µTP connections",
-            "Accept µTP as well as TCP peers.",
+            "Try µTP if TCP fails or takes over a second to connect.",
             cfg.utp,
         );
         note(

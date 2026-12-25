@@ -48,7 +48,7 @@ impl Default for Config {
             peers: 250,
             dht: true,
             lan: true,
-            utp: false,
+            utp: true,
             upnp: false,
             interface: String::new(),
             tags: Default::default(),
@@ -118,6 +118,17 @@ impl Config {
             upload_bps: rate(up),
         }
     }
+    fn connections() -> ConnectionOptions {
+        ConnectionOptions {
+            peer_opts: Some(PeerConnectionOptions {
+                // Keep up to 7.8 MiB in flight on high-latency links. The
+                // engine still honors each peer's smaller advertised reqq.
+                max_request_window: Some(500),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
     pub async fn start(&self) -> Result<Arc<Session>> {
         let mut listen = ListenerOptions::default();
         listen.listen_addr.set_port(self.port);
@@ -133,6 +144,7 @@ impl Config {
                 }),
                 fastresume: true,
                 listen: Some(listen),
+                connect: Some(Self::connections()),
                 dht: self.dht.then_some(DhtSessionConfig {
                     bootstrap_addrs: Some(
                         [
@@ -545,6 +557,15 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn local_swarm() -> Result<()> {
+        transfer_from(ListenerMode::TcpOnly).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn falls_back_to_utp_when_tcp_is_unavailable() -> Result<()> {
+        transfer_from(ListenerMode::UtpOnly).await
+    }
+
+    async fn transfer_from(seed_mode: ListenerMode) -> Result<()> {
         let root = tempfile::tempdir()?;
         let src = root.path().join("seed");
         fs::create_dir(&src)?;
@@ -562,7 +583,13 @@ mod tests {
                     dht: None,
                     disable_local_service_discovery: true,
                     disable_trackers: false,
+                    connect: Some(Config::connections()),
                     listen: Some(ListenerOptions {
+                        mode: if persist {
+                            ListenerMode::TcpAndUtp
+                        } else {
+                            seed_mode
+                        },
                         listen_addr: "127.0.0.1:0".parse().unwrap(),
                         ipv4_only: true,
                         ..Default::default()

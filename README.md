@@ -46,8 +46,10 @@ Click a row to select it. Double-click to inspect files, peers and trackers. Rig
 - The download slot limit queues new jobs. Explicit resume can override it. Use Queue first in the details window to prioritize a waiting job. The paused filter also includes queued jobs.
 - Limits apply globally in KiB/s. Zero means unlimited. Nonzero limits below 16 KiB/s round up to one protocol block. The daily alternate schedule uses local whole hours and supports crossing midnight.
 - The optional watched directory imports new torrent files while Flow is running. It leaves the source files in place. Use a directory that only trusted users can write to.
-- Network settings apply after restart. TCP, DHT and LAN discovery are enabled by default. UPnP and µTP are opt-in. The interface field passes the device name to the engine. Flow has no independently verified VPN kill switch.
+- Network settings apply after restart. New profiles enable TCP, µTP, DHT and LAN discovery by default. Flow tries TCP first and falls back to µTP if TCP fails or takes more than a second to connect. UPnP remains opt-in. The interface field passes the device name to the engine. Flow has no independently verified VPN kill switch.
 - State lives under `$XDG_DATA_HOME/flow` or `~/.local/share/flow`. Close Flow before backing it up. Progress uses verified piece counts. Rates and upload ratios are session statistics. The data summary measures torrent progress, which may differ from filesystem allocation.
+
+Flow can keep up to 500 block requests outstanding per peer, subject to the peer’s advertised request limit. This helps keep high-latency connections busy. Actual throughput still depends on available peers, their upload speeds and the network path.
 
 ## Magnet discovery
 
@@ -66,7 +68,7 @@ The standalone `cargo run --release --example discovery` diagnostic contacts the
 
 ## Verification
 
-`make test` runs the local transfer and scheduling tests, Clippy, rustfmt and desktop file validation. The local swarm test uses a mock HTTP tracker to discover the seeder and verifies the downloaded bytes. A separate test resolves a trackerless magnet through nine local DHT nodes and verifies metadata from a real loopback seeder. Both tests run independently of the public DHT. `make gui-test` uses Xvfb, a private D-Bus session and temporary files. It exercises two loopback sessions, window resizing, filters, menus, dialogs and pause/resume. On Arch install `xorg-server-xvfb xorg-xauth dbus` for the GUI test. To capture the live test with ImageMagick installed, run the following command.
+`make test` runs the local transfer and scheduling tests, Clippy, rustfmt and desktop file validation. Local swarm tests use a mock HTTP tracker to discover a TCP-only or µTP-only seeder and verify the downloaded bytes. A separate test resolves a trackerless magnet through nine local DHT nodes and verifies metadata from a real loopback seeder. Both tests run independently of the public DHT. `make gui-test` uses Xvfb, a private D-Bus session and temporary files. It exercises two loopback sessions, window resizing, filters, menus, dialogs and pause/resume. On Arch install `xorg-server-xvfb xorg-xauth dbus` for the GUI test. To capture the live test with ImageMagick installed, run the following command.
 
 ```sh
 FLOW_CAPTURE=screenshots/transfers.png FLOW_SIZES=screenshots make gui-test
