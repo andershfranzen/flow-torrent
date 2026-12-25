@@ -348,8 +348,7 @@ pub async fn add(
         Ok::<_, anyhow::Error>((s, r, folder))
     })
     .await??;
-    // librqbit checks an explicit list with Vec::contains for each file.
-    // Its unrestricted mode selects all files without those quadratic scans.
+    // Keep full selections unrestricted to avoid storing and indexing every file ID.
     let all = files
         .iter()
         .copied()
@@ -522,6 +521,85 @@ mod tests {
         assert_eq!(summary.total_bytes, full.total_bytes);
         assert_eq!(summary.finished, full.finished);
         assert_eq!(summary.uploaded_bytes, full.uploaded_bytes);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explicit_file_selection_survives_initialization_and_restart() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("files");
+        fs::create_dir(&source)?;
+        for i in 0..5 {
+            fs::write(source.join(i.to_string()), vec![42; 8192])?;
+        }
+        let torrent = create_torrent(
+            &source,
+            CreateTorrentOptions {
+                piece_length: Some(16384),
+                ..Default::default()
+            },
+            &BlockingSpawner::new(2),
+        )
+        .await?
+        .as_bytes()?;
+
+        // Use librqbit directly because Flow rejects empty selections before add.
+        for (ids, selected_bytes) in [(vec![], 0), (vec![3, 0, 1, 3], 32768)] {
+            let dir = tempfile::tempdir()?;
+            let session = || {
+                Session::new_with_opts(
+                    dir.path().to_owned(),
+                    SessionOptions {
+                        dht: None,
+                        listen: None,
+                        disable_trackers: true,
+                        disable_local_service_discovery: true,
+                        persistence: Some(SessionPersistenceConfig::Json {
+                            folder: Some(dir.path().join("session")),
+                        }),
+                        fastresume: true,
+                        ..Default::default()
+                    },
+                )
+            };
+            let client = session().await?;
+            let add_files = |files| {
+                client.add_torrent(
+                    AddTorrent::from_bytes(torrent.clone()),
+                    Some(AddTorrentOptions {
+                        only_files: Some(files),
+                        paused: true,
+                        ..Default::default()
+                    }),
+                )
+            };
+            assert!(add_files(vec![5]).await.is_err());
+            let job = add_files(ids.clone()).await?.into_handle().unwrap();
+            let hash = job.info_hash();
+            let check = |job: &ManagedTorrent| -> Result<()> {
+                assert_eq!(job.only_files().as_ref(), Some(&ids));
+                // Files 2 and 3 share a piece. Only file 3 should be extended.
+                assert_eq!(job.stats().total_bytes, selected_bytes);
+                let metadata = job.metadata.load();
+                for (i, file) in metadata.as_ref().unwrap().file_infos.iter().enumerate() {
+                    let path = job.output_folder().join(&file.relative_filename);
+                    let expected = if ids.contains(&i) { 8192 } else { 0 };
+                    assert_eq!(fs::metadata(path)?.len(), expected);
+                }
+                Ok(())
+            };
+            job.wait_until_initialized().await?;
+            check(&job)?;
+            client.stop().await;
+            drop(job);
+            drop(client);
+
+            let client = session().await?;
+            let restored = client.get(hash.into()).context("missing torrent")?;
+            restored.wait_until_initialized().await?;
+            check(&restored)?;
+            client.stop().await;
+        }
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
