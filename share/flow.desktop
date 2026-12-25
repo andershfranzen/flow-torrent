@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Flow
+GenericName=BitTorrent Client
+Comment=Download, create and seed torrents
+Exec=flow %U
+Icon=flow
+Terminal=false
+Categories=Network;FileTransfer;P2P;
+MimeType=application/x-bittorrent;x-scheme-handler/magnet;
+StartupWMClass=io.flowtorrent.Flow

@@ -1,0 +1,21 @@
+PREFIX ?= $(HOME)/.local
+
+.PHONY: build test gui-test install
+build:
+	cargo build --locked --release
+
+test:
+	cargo test --locked --release
+	cargo clippy --locked --release --all-targets -- -D warnings
+	cargo fmt --check
+	desktop-file-validate share/flow.desktop
+
+gui-test:
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	GTK_A11Y=none GSK_RENDERER=cairo GDK_BACKEND=x11 XDG_DATA_HOME="$$tmp" dbus-run-session -- xvfb-run -a -s '-screen 0 1240x850x24' cargo test --locked --release dashboard -- --ignored --nocapture
+
+install: build
+	install -Dm755 target/release/flow "$(DESTDIR)$(PREFIX)/bin/flow"
+	install -Dm644 share/flow.svg "$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/flow.svg"
+	install -Dm644 share/flow.desktop "$(DESTDIR)$(PREFIX)/share/applications/io.flowtorrent.Flow.desktop"
+	update-desktop-database "$(DESTDIR)$(PREFIX)/share/applications"

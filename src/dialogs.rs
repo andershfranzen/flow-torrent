@@ -1,0 +1,881 @@
+use super::*;
+use gtk::{CheckButton, Entry};
+fn dialog(a: &App, title: &str, width: i32) -> (Window, Panel) {
+    let w = Window::builder()
+        .transient_for(&a.win)
+        .modal(true)
+        .destroy_with_parent(true)
+        .title(title)
+        .default_width(width.min(a.win.width().max(280)))
+        .build();
+    let p = panel(true, 12);
+    pad(&p, 20);
+    let view = gtk::ScrolledWindow::builder()
+        .child(&p)
+        .propagate_natural_height(true)
+        .max_content_height(a.win.height().max(200))
+        .build();
+    let shell = gtk::Overlay::new();
+    shell.set_child(Some(&view));
+    let sensor = gtk::DrawingArea::new();
+    sensor.set_can_target(false);
+    shell.add_overlay(&sensor);
+    let content = p.clone();
+    sensor.connect_resize(move |_, width, _| {
+        pad(&content, if width < 480 { 12 } else { 20 });
+        fn adapt(p: &Panel, width: i32) {
+            if p.has_css_class("page") {
+                p.set_spacing(if width < 490 { 7 } else { 12 })
+            }
+            let mut next = p.first_child();
+            while let Some(child) = next {
+                next = child.next_sibling();
+                if let Some(line) = child.downcast_ref::<Panel>()
+                    && line.has_css_class("adaptive")
+                {
+                    line.set_spacing(if width < 490 { 5 } else { 8 });
+                    line.set_orientation(if width < 490 { Vertical } else { Horizontal });
+                }
+                if let Some(l) = child.downcast_ref::<Label>() {
+                    l.set_wrap(true);
+                }
+                if child.has_css_class("segments") {
+                    if width < 440 {
+                        child.add_css_class("slim")
+                    } else {
+                        child.remove_css_class("slim")
+                    }
+                }
+                if child.has_css_class("pages")
+                    && let Some(viewport) = child.first_child()
+                    && let Some(inner) = viewport.first_child()
+                    && let Some(stack) = inner.downcast_ref::<gtk::Stack>()
+                {
+                    let mut next = stack.first_child();
+                    while let Some(c) = next {
+                        next = c.next_sibling();
+                        if let Some(page) = c.downcast_ref::<Panel>() {
+                            adapt(page, width)
+                        }
+                    }
+                }
+            }
+        }
+        adapt(&content, width);
+    });
+    w.set_child(Some(&shell));
+    let head = gtk::HeaderBar::new();
+    head.set_title_widget(Some(&label(title, "heading")));
+    head.set_decoration_layout(Some(":close"));
+    w.set_titlebar(Some(&head));
+    p.connect_map(fade);
+    let keys = gtk::EventControllerKey::new();
+    let weak = w.downgrade();
+    keys.connect_key_pressed(move |_, k, _, _| {
+        if k == gdk::Key::Escape
+            && let Some(w) = weak.upgrade()
+            && w.is_deletable()
+        {
+            w.close();
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    w.add_controller(keys);
+    w.connect_close_request(|w| {
+        w.set_child(gtk::Widget::NONE);
+        glib::Propagation::Proceed
+    });
+    (w, p)
+}
+fn input(p: &Panel, title: &str, text: &str) -> Entry {
+    if !title.is_empty() {
+        p.append(&label(title, "dim"))
+    }
+    let e = Entry::new();
+    e.set_text(text);
+    flex(&e);
+    p.append(&e);
+    e
+}
+fn check(p: &Panel, s: &str, on: bool) -> CheckButton {
+    let b = CheckButton::new();
+    if !s.is_empty() {
+        let l = label(s, "");
+        l.set_wrap(true);
+        b.set_child(Some(&l));
+    }
+    b.set_active(on);
+    p.append(&b);
+    b
+}
+fn browse(w: &Window, p: &Panel, e: &Entry, folder: bool) {
+    let w = w.clone();
+    let e = e.clone();
+    p.append(&button(
+        if folder { "Folder…" } else { "File…" },
+        move || {
+            let e = e.clone();
+            let w = w.clone();
+            glib::spawn_future_local(async move {
+                let d = gtk::FileDialog::new();
+                let result = if folder {
+                    d.select_folder_future(Some(&w)).await
+                } else {
+                    d.open_future(Some(&w)).await
+                };
+                if let Ok(f) = result
+                    && let Some(path) = f.path()
+                {
+                    e.set_text(&path.display().to_string())
+                }
+            });
+        },
+    ));
+}
+fn action(w: &Window, p: &Panel, text: &str, f: impl Fn(&Window, &Button) + 'static) -> Button {
+    let b = Button::with_label(text);
+    b.add_css_class("accent");
+    let w = w.clone();
+    b.connect_clicked(move |b| f(&w, b));
+    p.append(&b);
+    b
+}
+fn files(p: &Panel, items: Vec<(String, u64, bool)>) -> Rc<Vec<CheckButton>> {
+    let list = panel(true, 3);
+    let checks = Rc::new(
+        items
+            .into_iter()
+            .map(|(name, len, on)| {
+                let line = panel(false, 10);
+                let b = check(&line, "", on);
+                let l = label(&name, "");
+                clip(&l);
+                l.set_tooltip_text(Some(&name));
+                line.append(&l);
+                line.append(&label(&size(len), "dim"));
+                list.append(&line);
+                b
+            })
+            .collect::<Vec<_>>(),
+    );
+    let top = panel(false, 6);
+    let t = label(
+        &format!(
+            "{} {}",
+            checks.len(),
+            if checks.len() == 1 { "file" } else { "files" }
+        ),
+        "dim",
+    );
+    flex(&t);
+    top.append(&t);
+    for (text, state) in [("All", true), ("None", false)] {
+        let checks = checks.clone();
+        top.append(&button(text, move || {
+            for b in checks.iter() {
+                b.set_active(state)
+            }
+        }))
+    }
+    p.append(&top);
+    let sc = scroll(&list);
+    sc.add_css_class("filebox");
+    sc.set_min_content_height(145);
+    p.append(&sc);
+    checks
+}
+fn selected(checks: &[CheckButton]) -> Vec<usize> {
+    checks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| b.is_active().then_some(i))
+        .collect()
+}
+fn submit<T: Send + 'static>(
+    w: &Window,
+    b: &Button,
+    task: impl Future<Output = Result<T>> + Send + 'static,
+    done: impl FnOnce(T) + 'static,
+) {
+    let w = w.clone();
+    let b = b.clone();
+    let text = b.label();
+    b.set_sensitive(false);
+    let spinner = gtk::Spinner::new();
+    spinner.start();
+    let line = panel(false, 10);
+    line.set_halign(gtk::Align::Center);
+    line.append(&spinner);
+    line.append(&label("Working…", ""));
+    b.set_child(Some(&line));
+    let task = tokio::spawn(task);
+    let cancel = task.abort_handle();
+    if text.as_deref() == Some("Review files") {
+        w.connect_close_request(move |_| {
+            cancel.abort();
+            glib::Propagation::Proceed
+        });
+    } else {
+        w.set_deletable(false);
+    }
+    glib::spawn_future_local(async move {
+        let res = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+        w.set_deletable(true);
+        if !w.is_visible() {
+            return;
+        }
+        match res {
+            Ok(v) => {
+                w.close();
+                done(v)
+            }
+            Err(e) => {
+                b.set_sensitive(true);
+                b.set_label(text.as_deref().unwrap_or("Retry"));
+                error(&w, format!("{e:#}"))
+            }
+        }
+    });
+}
+impl App {
+    pub fn export(self: &Ui, h: Job) {
+        let app = self.clone();
+        glib::spawn_future_local(async move {
+            let d = gtk::FileDialog::new();
+            d.set_initial_name(Some(&format!(
+                "{}.torrent",
+                h.name()
+                    .unwrap_or_else(|| h.info_hash().as_string())
+                    .replace('/', "_")
+            )));
+            if let Ok(file) = d.save_future(Some(&app.win)).await
+                && let Some(meta) = h.metadata.load_full()
+            {
+                match file
+                    .replace_contents_future(
+                        meta.torrent_bytes.clone(),
+                        None,
+                        false,
+                        gio::FileCreateFlags::NONE,
+                    )
+                    .await
+                {
+                    Ok(_) => app.notify("Torrent exported"),
+                    Err((_, e)) => error(&app.win, e),
+                }
+            }
+        });
+    }
+    pub fn pick_file(self: &Ui) {
+        let a = self.clone();
+        glib::spawn_future_local(async move {
+            let filter = gtk::FileFilter::new();
+            filter.add_pattern("*.torrent");
+            filter.set_name(Some("BitTorrent files"));
+            let d = gtk::FileDialog::new();
+            d.set_default_filter(Some(&filter));
+            if let Ok(f) = d.open_future(Some(&a.win)).await
+                && let Some(path) = f.path()
+            {
+                a.add_dialog(path.display().to_string())
+            }
+        });
+    }
+    pub fn add_dialog(self: &Ui, src: String) {
+        if is_magnet(src.trim()) {
+            if let Err(e) = self.lookup(src.trim().to_owned()) {
+                error(&self.win, e)
+            }
+            return;
+        }
+        self.source_dialog(src, true)
+    }
+    pub fn edit_source(self: &Ui, src: String) {
+        self.source_dialog(src, false)
+    }
+    fn source_dialog(self: &Ui, src: String, auto: bool) {
+        let (w, p) = dialog(self, "Add transfer", 600);
+        p.append(&label(
+            "Magnet link, info hash, torrent URL or local file",
+            "dim",
+        ));
+        let row = panel(false, 8);
+        row.add_css_class("adaptive");
+        p.append(&row);
+        let e = input(&row, "", src.trim());
+        browse(&w, &row, &e, false);
+        let tracker = input(&p, "Additional tracker (optional)", "");
+        tracker.set_placeholder_text(Some("https://… or udp://…"));
+        tracker.set_visible(false);
+        let heading = tracker.prev_sibling().unwrap();
+        heading.set_visible(false);
+        let show = |e: &Entry, t: &Entry, l: &gtk::Widget| {
+            let magnet = is_magnet(e.text().trim());
+            t.set_visible(magnet);
+            l.set_visible(magnet);
+        };
+        show(&e, &tracker, &heading);
+        let extra = tracker.clone();
+        e.connect_changed(move |e| show(e, &extra, &heading));
+        let a = self.clone();
+        let entry = e.clone();
+        let b = action(&w, &p, "Review files", move |w, b| {
+            let a = a.clone();
+            let mut src = entry.text().trim().to_owned();
+            if is_magnet(&src) {
+                let t = tracker.text();
+                let t = t.trim();
+                if !t.is_empty() {
+                    if !url::Url::parse(t).is_ok_and(|u| {
+                        u.has_host() && matches!(u.scheme(), "http" | "https" | "udp")
+                    }) {
+                        error(w, "Enter a valid HTTP, HTTPS or UDP tracker URL");
+                        return;
+                    }
+                    if !src.starts_with("magnet:") {
+                        src = format!("magnet:?xt=urn:btih:{src}")
+                    }
+                    let Ok(mut link) = url::Url::parse(&src) else {
+                        error(w, "Invalid magnet link");
+                        return;
+                    };
+                    link.query_pairs_mut().append_pair("tr", t);
+                    src = link.to_string();
+                }
+                match a.lookup(src) {
+                    Ok(()) => w.close(),
+                    Err(e) => error(w, e),
+                }
+                return;
+            }
+            submit(w, b, inspect(a.session.clone(), src), move |r| {
+                a.review(Arc::new(r))
+            });
+        });
+        e.connect_activate({
+            let b = b.clone();
+            move |_| {
+                if b.is_sensitive() {
+                    b.emit_clicked()
+                }
+            }
+        });
+        w.present();
+        if auto && !src.trim().is_empty() {
+            b.emit_clicked()
+        }
+    }
+    pub fn review(self: &Ui, r: Arc<librqbit::ListOnlyResponse>) {
+        let (w, p) = dialog(self, "Review transfer", 640);
+        let name = r.info.name().unwrap_or_default().into_owned();
+        let t = label(&name, "title");
+        clip(&t);
+        p.append(&t);
+        let mut path = self.cfg.borrow().folder.clone();
+        if r.info.iter_file_details().count() > 1
+            && let Some(part) = r.output_folder.file_name()
+        {
+            path.push(part)
+        }
+        p.append(&label("Save files in", "dim"));
+        let line = panel(false, 6);
+        line.add_css_class("adaptive");
+        p.append(&line);
+        let dest = input(&line, "", &path.display().to_string());
+        browse(&w, &line, &dest, true);
+        let checks = files(
+            &p,
+            r.info
+                .iter_file_details()
+                .map(|f| (f.filename.to_pathbuf().display().to_string(), f.len, true))
+                .collect(),
+        );
+        let tag = input(&p, "", "");
+        tag.set_placeholder_text(Some("Category or tags (optional)"));
+        let paused = check(&p, "Start paused", false);
+        let reuse = check(
+            &p,
+            "Recheck existing files and replace mismatched pieces",
+            false,
+        );
+        let a = self.clone();
+        let lengths = r.info.iter_file_lengths().collect::<Vec<_>>();
+        let bytes = lengths.iter().sum();
+        let selection = checks.clone();
+        let add_button = action(
+            &w,
+            &p,
+            &format!("Add transfer   ·   {}", size(bytes)),
+            move |w, b| {
+                let cfg = a.cfg.borrow();
+                let queue = !paused.is_active()
+                    && cfg.slots > 0
+                    && (!cfg.queue.is_empty()
+                        || jobs(&a.session)
+                            .iter()
+                            .filter(|h| !h.is_paused() && !h.stats().finished)
+                            .count()
+                            >= cfg.slots);
+                let a = a.clone();
+                let tag = tag.text().trim().to_string();
+                submit(
+                    w,
+                    b,
+                    add(
+                        a.session.clone(),
+                        r.clone(),
+                        PathBuf::from(dest.text().as_str()),
+                        selected(&checks),
+                        paused.is_active() || queue,
+                        reuse.is_active(),
+                    ),
+                    move |h| {
+                        let key = h.info_hash().as_string();
+                        a.change(|c| {
+                            if queue {
+                                c.queue.push(key.clone())
+                            }
+                            if !tag.is_empty() {
+                                c.tags.insert(key, tag);
+                            }
+                        });
+                        a.refresh(false);
+                    },
+                );
+            },
+        );
+        let total = Rc::new(Cell::new(bytes));
+        for (check, len) in selection.iter().zip(lengths) {
+            let total = total.clone();
+            let button = add_button.downgrade();
+            check.connect_toggled(move |c| {
+                if let Some(b) = button.upgrade() {
+                    let n = if c.is_active() {
+                        total.get() + len
+                    } else {
+                        total.get().saturating_sub(len)
+                    };
+                    total.set(n);
+                    b.set_label(&format!("Add transfer   ·   {}", size(n)));
+                    b.set_sensitive(n > 0);
+                }
+            });
+        }
+        w.present();
+    }
+    pub fn remove(self: &Ui, h: Job) {
+        let d=gtk::AlertDialog::builder().message(format!("Remove {}?",h.name().unwrap_or_default())).detail("Removing keeps your files. Deleting permanently removes all files listed by the torrent, including any existing files you reused.").cancel_button(0).default_button(0).build();
+        d.set_buttons(&["Cancel", "Remove", "Delete files"]);
+        let a = self.clone();
+        glib::spawn_future_local(async move {
+            if let Ok(choice @ (1 | 2)) = d.choose_future(Some(&a.win)).await {
+                let key = h.info_hash().as_string();
+                let s = a.session.clone();
+                let app = a.clone();
+                work(
+                    &a.win,
+                    async move { s.delete(h.id().into(), choice == 2).await },
+                    move |_| {
+                        app.change(|c| {
+                            c.tags.remove(&key);
+                            c.queue.retain(|k| k != &key);
+                        });
+                        app.refresh(false);
+                    },
+                );
+            }
+        });
+    }
+    pub fn details(self: &Ui, h: Job) {
+        let (w, p) = dialog(self, "Transfer details", 710);
+        w.set_default_height(525.min(self.win.height()));
+        let title = label(&h.name().unwrap_or_default(), "title");
+        clip(&title);
+        p.append(&title);
+        let stack = pages(&p, &["Overview", "Files", "Peers", "Trackers"]);
+        let page = |name: &str| components::page(&stack, name);
+        let info = page("Overview");
+        let key = h.info_hash().as_string();
+        for (name, value) in [
+            ("Info hash", key.clone()),
+            ("Location", h.output_folder().display().to_string()),
+        ] {
+            info.append(&label(name, "dim"));
+            let l = label(&value, "");
+            l.set_selectable(true);
+            l.set_wrap(true);
+            l.set_wrap_mode(gtk::pango::WrapMode::Char);
+            info.append(&l)
+        }
+        let status = label("", "");
+        status.set_wrap(true);
+        info.append(&status);
+        let tag = input(
+            &info,
+            "Category or tags",
+            self.cfg
+                .borrow()
+                .tags
+                .get(&key)
+                .map(String::as_str)
+                .unwrap_or(""),
+        );
+        let content = page("Files");
+        let only = h.only_files();
+        let st = h.stats();
+        let Some(meta) = h.metadata.load_full() else {
+            return;
+        };
+        let checks = files(
+            &content,
+            meta.file_infos
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let bytes = st.file_progress.get(i).copied().unwrap_or_default();
+                    (
+                        format!(
+                            "{:3.0}%    {}",
+                            100. * bytes as f64 / f.len.max(1) as f64,
+                            f.relative_filename.display()
+                        ),
+                        f.len,
+                        only.as_ref().is_none_or(|v| v.contains(&i)),
+                    )
+                })
+                .collect(),
+        );
+        let peers = page("Peers");
+        let pl = label("", "");
+        pl.set_selectable(true);
+        pl.set_valign(gtk::Align::Start);
+        peers.append(&scroll(&pl));
+        let trackers = page("Trackers");
+        let tr = label(
+            &h.shared()
+                .trackers
+                .iter()
+                .map(|u| u.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            "",
+        );
+        tr.set_selectable(true);
+        tr.set_wrap(true);
+        tr.set_wrap_mode(gtk::pango::WrapMode::Char);
+        tr.set_valign(gtk::Align::Start);
+        if tr.text().is_empty() {
+            tr.set_label("No trackers in this torrent")
+        }
+        trackers.append(&scroll(&tr));
+        let job = h.clone();
+        let weak = w.downgrade();
+        let refresh = move || {
+            let st = job.stats();
+            status.set_label(&format!(
+                "{} of {}    ·    {} uploaded    ·    {}\n{}",
+                size(st.progress_bytes),
+                size(st.total_bytes),
+                size(st.uploaded_bytes),
+                st.state,
+                st.error.unwrap_or_default()
+            ));
+            let mut lines = vec![];
+            if let Some(live) = job.live() {
+                for (addr, p) in live.per_peer_stats_snapshot(Default::default()).peers {
+                    lines.push(format!(
+                        "{addr}    {}    ↓ {}    ↑ {}",
+                        p.client_name.unwrap_or_default(),
+                        size(p.counters.fetched_bytes),
+                        size(p.counters.uploaded_bytes)
+                    ))
+                }
+            }
+            lines.sort();
+            pl.set_label(&if lines.is_empty() {
+                "No connected peers".into()
+            } else {
+                lines.join("\n")
+            });
+        };
+        refresh();
+        glib::timeout_add_seconds_local(1, move || {
+            if weak.upgrade().is_none_or(|w| !w.is_visible()) {
+                return glib::ControlFlow::Break;
+            }
+            refresh();
+            glib::ControlFlow::Continue
+        });
+        let row = panel(false, 6);
+        row.add_css_class("adaptive");
+        p.append(&row);
+        let job = h.clone();
+        let a = self.clone();
+        let win = w.clone();
+        let remove = button("Remove", move || {
+            win.close();
+            a.remove(job.clone())
+        });
+        remove.add_css_class("danger");
+        row.append(&remove);
+        let uri = gio::File::for_path(h.output_folder()).uri();
+        let win = w.clone();
+        row.append(&button("Open folder", move || {
+            if let Err(e) = gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE)
+            {
+                error(&win, e)
+            }
+        }));
+        let link = magnet(&h);
+        row.append(&button("Copy magnet", move || {
+            gdk::Display::default().unwrap().clipboard().set_text(&link)
+        }));
+        if self.cfg.borrow().queue.contains(&key) {
+            let a = self.clone();
+            let k = key.clone();
+            let win = w.clone();
+            row.append(&button("Queue first", move || {
+                a.change(|c| {
+                    c.queue.retain(|v| *v != k);
+                    c.queue.insert(0, k.clone())
+                });
+                win.close()
+            }));
+        }
+        let a = self.clone();
+        let save = action(&w, &row, "Apply", move |w, b| {
+            let ids = selected(&checks);
+            if ids.is_empty() {
+                error(w, "Select at least one file");
+                return;
+            }
+            let app = a.clone();
+            let key = key.clone();
+            let text = tag.text().to_string();
+            let s = a.session.clone();
+            let job = h.clone();
+            submit(
+                w,
+                b,
+                async move {
+                    if job.only_files().as_ref() != Some(&ids) {
+                        s.update_only_files(&job, &ids.into_iter().collect())
+                            .await?
+                    }
+                    Ok(())
+                },
+                move |_| {
+                    app.change(|c| {
+                        c.tags.insert(key, text);
+                    });
+                    app.refresh(false)
+                },
+            );
+        });
+        flex(&save);
+        w.present();
+    }
+    pub fn preferences(self: &Ui) {
+        use crate::preferences::{Form, interfaces, note};
+        let (w, root) = dialog(self, "Settings", 600);
+        root.add_css_class("settings");
+        w.set_default_height(596.min(self.win.height()));
+        let stack = pages(&root, &["Transfers", "Network", "Schedule"]);
+        let transfers = page(&stack, "Transfers");
+        let network = page(&stack, "Network");
+        let schedule = page(&stack, "Schedule");
+        let form = Form::new(&w);
+        let cfg = self.cfg.borrow();
+        let folder = form.directory(
+            &transfers,
+            "Download folder",
+            &cfg.folder.display().to_string(),
+        );
+        let watch = form.directory(&transfers, "Watch folder", &cfg.watch);
+        note(
+            &transfers,
+            "New torrent files in the watch folder are added automatically. Clear the path to turn this off.",
+        );
+        transfers.append(&gtk::Separator::new(Horizontal));
+        let slots = form.number(&transfers, "Concurrent downloads", cfg.slots as u32, 10000);
+        let down = form.number(&transfers, "Download limit (KiB/s)", cfg.down, 4000000);
+        let up = form.number(&transfers, "Upload limit (KiB/s)", cfg.up, 4000000);
+        note(
+            &transfers,
+            "0 means unlimited. The minimum nonzero speed is 16 KiB/s.",
+        );
+
+        let devices = interfaces(&cfg.interface);
+        let index = devices
+            .iter()
+            .position(|name| name == &cfg.interface)
+            .unwrap_or_default();
+        let interface = form.choice(&network, "Network interface", &devices, index as u32);
+        let port = form.number(&network, "Incoming port", cfg.port.into(), 65535);
+        let peers = form.number(&network, "Peer limit", cfg.peers as u32, 100000);
+        peers.set_range(1., 100000.);
+        network.append(&gtk::Separator::new(Horizontal));
+        let dht = form.switch(
+            &network,
+            "Find peers via DHT",
+            "Discover peers without a tracker.",
+            cfg.dht,
+        );
+        let lan = form.switch(
+            &network,
+            "Local peer discovery",
+            "Discover other clients on your local network.",
+            cfg.lan,
+        );
+        let upnp = form.switch(
+            &network,
+            "UPnP port forwarding",
+            "Ask your router to forward the incoming port.",
+            cfg.upnp,
+        );
+        let utp = form.switch(
+            &network,
+            "Allow µTP connections",
+            "Accept µTP as well as TCP peers.",
+            cfg.utp,
+        );
+        note(
+            &network,
+            "Port 0 selects a port automatically. Network changes apply after restarting Flow.",
+        );
+
+        let enabled = form.switch(
+            &schedule,
+            "Use alternate speeds daily",
+            "Limit transfers during a daily time range.",
+            cfg.scheduled,
+        );
+        schedule.append(&gtk::Separator::new(Horizontal));
+        let hours = (0..24).map(|h| format!("{h:02}:00")).collect::<Vec<_>>();
+        let start = form.choice(&schedule, "Start time", &hours, cfg.start.min(23).into());
+        let end = form.choice(&schedule, "End time", &hours, cfg.end.min(23).into());
+        let alt_down = form.number(&schedule, "Download limit (KiB/s)", cfg.alt_down, 4000000);
+        let alt_up = form.number(&schedule, "Upload limit (KiB/s)", cfg.alt_up, 4000000);
+        for control in [
+            start.upcast_ref::<gtk::Widget>(),
+            end.upcast_ref(),
+            alt_down.upcast_ref(),
+            alt_up.upcast_ref(),
+        ] {
+            enabled
+                .bind_property("active", control, "sensitive")
+                .sync_create()
+                .build();
+        }
+        note(
+            &schedule,
+            "Times follow your local clock. For an overnight schedule, set the end time earlier than the start.",
+        );
+        root.append(&gtk::Separator::new(Horizontal));
+        let footer = panel(false, 8);
+        footer.set_homogeneous(true);
+        root.append(&footer);
+        let weak = w.downgrade();
+        footer.append(&button("Cancel", move || {
+            if let Some(w) = weak.upgrade() {
+                w.close()
+            }
+        }));
+        let initial = footer.first_child().unwrap();
+        let a = self.clone();
+        action(&w, &footer, "Save settings", move |w, _| {
+            let watch = watch.text().trim().to_string();
+            if !watch.is_empty()
+                && (!std::path::Path::new(&watch).is_absolute()
+                    || !std::path::Path::new(&watch).is_dir())
+            {
+                error(w, "Choose an existing folder to watch");
+                return;
+            }
+            if enabled.is_active() && start.selected() == end.selected() {
+                error(w, "Choose different hours for the start and end");
+                return;
+            }
+            let path = PathBuf::from(folder.text().as_str());
+            if !path.is_absolute() {
+                error(w, "Choose an absolute directory");
+                return;
+            }
+            let rate = |spin: &gtk::SpinButton| match spin.value_as_int() {
+                1..=15 => 16,
+                n => n as u32,
+            };
+            if a.change(|c| {
+                c.watch = watch;
+                c.scheduled = enabled.is_active();
+                c.start = start.selected() as u8;
+                c.end = end.selected() as u8;
+                c.alt_down = rate(&alt_down);
+                c.alt_up = rate(&alt_up);
+                c.folder = path;
+                c.down = rate(&down);
+                c.up = rate(&up);
+                c.port = port.value_as_int() as u16;
+                c.peers = peers.value_as_int() as usize;
+                c.dht = dht.is_active();
+                c.lan = lan.is_active();
+                c.utp = utp.is_active();
+                c.upnp = upnp.is_active();
+                c.interface = if interface.selected() == 0 {
+                    String::new()
+                } else {
+                    devices[interface.selected() as usize].clone()
+                };
+                c.slots = slots.value_as_int() as usize
+            }) {
+                a.apply_limits();
+                a.monitor();
+                a.notify("Settings saved");
+                w.close()
+            }
+        });
+        gtk::prelude::GtkWindowExt::set_focus(&w, Some(&initial));
+        w.present();
+    }
+    pub fn creator(self: &Ui) {
+        let (w, p) = dialog(self, "Create torrent", 605);
+        p.append(&label("Source", "dim"));
+        let line = panel(false, 6);
+        line.add_css_class("adaptive");
+        p.append(&line);
+        let source = input(&line, "", "");
+        browse(&w, &line, &source, false);
+        browse(&w, &line, &source, true);
+        let out = input(&p, "Save torrent as", "");
+        let o = out.clone();
+        source.connect_changed(move |e| o.set_text(&format!("{}.torrent", e.text())));
+        let trackers = input(&p, "Trackers (space separated, optional)", "");
+        let a = self.clone();
+        action(&w, &p, "Create torrent", move |w, b| {
+            let a = a.clone();
+            let path = out.text().to_string();
+            submit(
+                w,
+                b,
+                create(
+                    source.text().as_str().into(),
+                    path.clone().into(),
+                    trackers
+                        .text()
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect(),
+                ),
+                move |_| {
+                    gtk::AlertDialog::builder()
+                        .message("Torrent created")
+                        .detail(path)
+                        .build()
+                        .show(Some(&a.win))
+                },
+            );
+        });
+        w.present();
+    }
+}
