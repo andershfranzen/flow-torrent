@@ -298,6 +298,18 @@ impl FileList {
     }
 }
 
+fn file_selection_changed(current: Option<Vec<usize>>, selected: &[usize], count: usize) -> bool {
+    let Some(mut current) = current else {
+        return !selected.iter().copied().eq(0..count);
+    };
+    if current.len() != selected.len() {
+        return true;
+    }
+    // FileList::selected visits each file in order. librqbit stores updates in HashSet order.
+    current.sort_unstable();
+    current != selected
+}
+
 enum Operation {
     Review,
     Commit,
@@ -804,9 +816,7 @@ impl App {
                 Operation::Commit,
                 async move {
                     if let Some((ids, count)) = selection
-                        && job
-                            .only_files()
-                            .map_or(ids.len() != count, |current| current != ids)
+                        && file_selection_changed(job.only_files(), &ids, count)
                     {
                         s.update_only_files(&job, &ids.into_iter().collect())
                             .await?
@@ -1026,5 +1036,30 @@ impl App {
             );
         });
         w.present();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_selection_changed;
+
+    #[test]
+    fn file_selection_compares_membership() {
+        let selected = &[0, 2, 3];
+        assert!(!file_selection_changed(Some(vec![3, 0, 2]), selected, 4));
+        assert!(!file_selection_changed(Some(vec![0, 2, 3]), selected, 4));
+        assert!(file_selection_changed(Some(vec![3, 1, 0]), selected, 4));
+        assert!(file_selection_changed(Some(vec![0, 2]), selected, 4));
+        assert!(file_selection_changed(Some(vec![0, 2, 2]), selected, 4));
+        assert!(file_selection_changed(Some(vec![0, 2, 4]), selected, 4));
+    }
+
+    #[test]
+    fn unrestricted_selection_matches_only_all_files() {
+        assert!(!file_selection_changed(None, &[0, 1, 2], 3));
+        assert!(!file_selection_changed(Some(vec![2, 0, 1]), &[0, 1, 2], 3));
+        assert!(file_selection_changed(None, &[0, 2], 3));
+        assert!(file_selection_changed(None, &[0, 1, 1], 3));
+        assert!(file_selection_changed(None, &[0, 1, 3], 3));
     }
 }
