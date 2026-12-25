@@ -12,6 +12,29 @@ use std::{
 };
 
 pub type Job = Arc<ManagedTorrent>;
+
+pub struct Session {
+    inner: Arc<librqbit::Session>,
+    add_lock: tokio::sync::Mutex<()>,
+}
+
+impl Session {
+    pub async fn new_with_opts(folder: PathBuf, opts: SessionOptions) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            inner: librqbit::Session::new_with_opts(folder, opts).await?,
+            add_lock: tokio::sync::Mutex::new(()),
+        }))
+    }
+}
+
+impl std::ops::Deref for Session {
+    type Target = Arc<librqbit::Session>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -342,10 +365,14 @@ pub async fn add(
 ) -> Result<Job> {
     ensure!(folder.is_absolute(), "Choose an absolute destination path");
     ensure!(!files.is_empty(), "Select at least one file");
+    // librqbit 9.1's JSON store chooses max(id) + 1 without reserving it.
+    // Keep destination checks and the persisted add together for this session.
+    let _guard = s.add_lock.lock().await;
+    let session = s.clone();
     // Thousands of files or a slow mount must not stall Tokio's network workers.
-    let (s, r, folder) = tokio::task::spawn_blocking(move || {
-        prepare_destination(&s, &r, &folder, reuse)?;
-        Ok::<_, anyhow::Error>((s, r, folder))
+    let (r, folder) = tokio::task::spawn_blocking(move || {
+        prepare_destination(&session, &r, &folder, reuse)?;
+        Ok::<_, anyhow::Error>((r, folder))
     })
     .await??;
     // librqbit checks an explicit list with Vec::contains for each file.
@@ -524,6 +551,122 @@ mod tests {
         assert_eq!(summary.uploaded_bytes, full.uploaded_bytes);
     }
 
+    async fn persistent_session(root: &Path, folder: &Path) -> Result<Arc<Session>> {
+        Session::new_with_opts(
+            folder.to_owned(),
+            SessionOptions {
+                dht: None,
+                disable_local_service_discovery: true,
+                disable_trackers: true,
+                persistence: Some(SessionPersistenceConfig::Json {
+                    folder: Some(root.join("session")),
+                }),
+                fastresume: true,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_adds_survive_restart() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dest = root.path().join("client");
+        let client = persistent_session(root.path(), &dest).await?;
+        let mut batch = Vec::new();
+        for i in 0..64u8 {
+            let path = root.path().join(format!("sample-{i}"));
+            fs::write(&path, [i])?;
+            let torrent = path.with_extension("torrent");
+            create(path, torrent.clone(), vec![]).await?;
+            batch.push(Arc::new(
+                inspect(client.clone(), torrent.display().to_string()).await?,
+            ));
+        }
+        let mut adds = tokio::task::JoinSet::new();
+        for meta in &batch {
+            adds.spawn(add(
+                client.clone(),
+                meta.clone(),
+                dest.clone(),
+                vec![0],
+                true,
+                false,
+            ));
+        }
+        while let Some(result) = adds.join_next().await {
+            result??.wait_until_initialized().await?;
+        }
+        assert_eq!(jobs(&client).len(), batch.len());
+        client.stop().await;
+        drop(client);
+
+        let restored = persistent_session(root.path(), &dest).await?;
+        assert_eq!(jobs(&restored).len(), batch.len());
+        for meta in batch {
+            let job = restored
+                .get(meta.info_hash.into())
+                .context("missing torrent")?;
+            job.wait_until_initialized().await?;
+            assert!(job.is_paused());
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_adds_recheck_hash_and_destination() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dest = root.path().join("client");
+        let client = persistent_session(root.path(), &dest).await?;
+        let source = root.path().join("same-name");
+        let make = async |i: u8| {
+            let torrent = root.path().join(format!("{i}.torrent"));
+            fs::write(&source, [i])?;
+            create(source.clone(), torrent.clone(), vec![]).await?;
+            inspect(client.clone(), torrent.display().to_string())
+                .await
+                .map(Arc::new)
+        };
+        let first = make(1).await?;
+        let second = make(2).await?;
+        let submit = |meta, folder| add(client.clone(), meta, folder, vec![0], true, true);
+        // A cancelled waiter must neither commit nor hold up the next import.
+        let guard = client.add_lock.lock().await;
+        {
+            let waiting = submit(first.clone(), dest.clone());
+            tokio::pin!(waiting);
+            tokio::select! {
+                biased;
+                _ = &mut waiting => panic!("add bypassed the session lock"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        drop(guard);
+        assert!(jobs(&client).is_empty());
+        let (one, duplicate, conflict) = tokio::join!(
+            biased;
+            submit(first.clone(), dest.clone()),
+            submit(first, dest.clone()),
+            submit(second.clone(), dest),
+        );
+        one?.wait_until_initialized().await?;
+        assert_eq!(
+            duplicate.err().unwrap().to_string(),
+            "Torrent already added"
+        );
+        assert_eq!(
+            conflict.err().unwrap().to_string(),
+            "Another transfer uses this path"
+        );
+        assert_eq!(jobs(&client).len(), 1);
+        submit(second, root.path().join("other"))
+            .await?
+            .wait_until_initialized()
+            .await?;
+        assert_eq!(jobs(&client).len(), 2);
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn full_selection_survives_restart() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -534,21 +677,7 @@ mod tests {
         }
         let torrent = root.path().join("all.torrent");
         create(source.clone(), torrent.clone(), vec![]).await?;
-        let session = || {
-            Session::new_with_opts(
-                source.clone(),
-                SessionOptions {
-                    dht: None,
-                    disable_local_service_discovery: true,
-                    disable_trackers: true,
-                    persistence: Some(SessionPersistenceConfig::Json {
-                        folder: Some(root.path().join("session")),
-                    }),
-                    fastresume: true,
-                    ..Default::default()
-                },
-            )
-        };
+        let session = || persistent_session(root.path(), &source);
         let client = session().await?;
         let meta = inspect(client.clone(), torrent.display().to_string()).await?;
         let hash = meta.info_hash;
