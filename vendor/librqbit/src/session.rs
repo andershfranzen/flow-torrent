@@ -1356,7 +1356,7 @@ impl Session {
         let id = if let Some(id) = opts.preferred_id {
             id
         } else if let Some(p) = self.persistence.as_ref() {
-            p.next_id().await?
+            p.id_for_add(info_hash).await?
         } else {
             self.next_id
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)

@@ -241,6 +241,22 @@ impl BitVFactory for JsonSessionPersistenceStore {
 
 #[async_trait]
 impl SessionPersistenceStore for JsonSessionPersistenceStore {
+    async fn id_for_add(&self, info_hash: Id20) -> anyhow::Result<TorrentId> {
+        // A failed restore leaves its row in session.json. Re-adding valid
+        // metadata must replace that row, or both IDs will share one cache.
+        let existing = self
+            .db_content
+            .read()
+            .await
+            .torrents
+            .iter()
+            .find_map(|(&id, entry)| (entry.info_hash == info_hash).then_some(id));
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        self.next_id().await
+    }
+
     async fn next_id(&self) -> anyhow::Result<TorrentId> {
         Ok(self
             .db_content

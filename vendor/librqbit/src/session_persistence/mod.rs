@@ -70,6 +70,9 @@ impl SerializedTorrent {
 #[async_trait]
 pub trait SessionPersistenceStore: core::fmt::Debug + Send + Sync + BitVFactory {
     async fn next_id(&self) -> anyhow::Result<TorrentId>;
+    async fn id_for_add(&self, _info_hash: Id20) -> anyhow::Result<TorrentId> {
+        self.next_id().await
+    }
     async fn store(&self, id: TorrentId, torrent: &ManagedTorrentHandle) -> anyhow::Result<()>;
     async fn delete(&self, id: TorrentId) -> anyhow::Result<()>;
     async fn get(&self, id: TorrentId) -> anyhow::Result<SerializedTorrent>;

@@ -624,11 +624,13 @@ mod tests {
         };
         let paused = seed("paused").await?;
         let live = seed("live").await?;
-        let (_, _, invalid) = seed("invalid").await?;
-        let (_, _, mismatch) = seed("mismatch").await?;
+        let (invalid_id, _, invalid) = seed("invalid").await?;
+        let (mismatch_id, _, mismatch) = seed("mismatch").await?;
+        let (missing_id, _, missing) = seed("missing").await?;
         client.stop().await;
         drop(client);
 
+        fs::remove_file(&missing)?;
         fs::write(&invalid, b"invalid")?;
         let other = root.path().join("other");
         fs::write(&other, "wrong torrent")?;
@@ -657,6 +659,31 @@ mod tests {
             assert_eq!(fs::metadata(file)?.modified()?, std::time::UNIX_EPOCH);
         }
 
+        // With no peers available, re-adding the original file should repair
+        // the saved entry, even when its cache held a different torrent.
+        assert!(!missing.exists());
+        let repairs = [
+            ("invalid", invalid_id, &invalid),
+            ("mismatch", mismatch_id, &mismatch),
+            ("missing", missing_id, &missing),
+        ];
+        for (name, id, cache) in repairs {
+            let file = root.path().join(format!("{name}.torrent"));
+            let meta = inspect(client.clone(), file.display().to_string()).await?;
+            let h = add(
+                client.clone(),
+                Arc::new(meta),
+                folder.clone(),
+                vec![0],
+                true,
+                true,
+            )
+            .await?;
+            h.wait_until_initialized().await?;
+            assert_eq!(h.id(), id);
+            assert_eq!(fs::read(cache)?, fs::read(file)?);
+        }
+
         client.delete(paused.0.into(), false).await?;
         assert!(!paused.2.exists());
         let h = client.get(live.0.into()).unwrap();
@@ -665,6 +692,15 @@ mod tests {
         drop(h);
         drop(client);
         let client = session().await?;
+        for (_, id, cache) in repairs {
+            let h = client.get(id.into()).context("missing repaired job")?;
+            h.wait_until_initialized().await?;
+            assert!(h.is_paused() && h.stats().finished);
+            client.delete(id.into(), false).await?;
+            assert!(!cache.exists());
+        }
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(json)?)?;
+        assert_eq!(saved["torrents"].as_object().unwrap().len(), 1);
         assert_eq!(jobs(&client).len(), 1);
         assert!(client.get(live.0.into()).unwrap().is_paused());
         Ok(())

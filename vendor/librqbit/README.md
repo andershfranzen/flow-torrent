@@ -23,5 +23,7 @@ In `src/session.rs`, restoring a JSON entry from its cached torrent file
 checks the decoded info hash before opening payload files. Matching entries
 using the default filesystem storage skip the redundant database and torrent
 file writes. A magnet recovered after a cache miss still saves its metadata.
+If restore could not load a job, adding valid metadata for the same hash
+reuses its JSON entry so a later deletion removes it completely.
 Run Flow's `json_restore_reuses_only_matching_torrent_files` and `local_swarm`
 tests when updating this patch.
