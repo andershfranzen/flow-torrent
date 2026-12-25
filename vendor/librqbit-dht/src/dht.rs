@@ -384,11 +384,11 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
                         next_refresh = now() + REQUERY_INTERVAL;
                         roots = this.fresh_roots(is_v4).await;
                     }
-                    if roots == 0 {
-                        roots = this.get_peers_root(is_v4)?;
-                    }
-                    if roots == 0 {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    if roots == 0
+                        && let Some(available) = this.queue_roots_or_wait(is_v4)?
+                    {
+                        // Keep checking the refresh deadline even if bootstrap stays silent.
+                        let _ = tokio::time::timeout(Duration::from_secs(1), available).await;
                         continue;
                     }
                     let mut queue = BTreeSet::new();
@@ -496,29 +496,34 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
             .unwrap_or(0)
     }
 
-    fn get_peers_root(&self, is_v4: bool) -> crate::Result<usize> {
-        let mut count = 0;
+    fn queue_roots_or_wait(
+        &self,
+        is_v4: bool,
+    ) -> crate::Result<Option<tokio::sync::futures::OwnedNotified>> {
         let table = if is_v4 {
             &self.dht.routing_table_v4
         } else {
             &self.dht.routing_table_v6
         };
+        let table = table.read();
+        let mut queued = false;
         for (id, addr) in table
-            .read()
             .sorted_by_distance_from(self.info_hash, now())
             .iter()
             .filter(|n| !matches!(n.status(now()), NodeStatus::Bad))
             .map(|n| (n.id(), n.addr()))
             .take(8)
         {
-            count += 1;
             self.node_tx
                 .send((Some(id), addr, 0))
                 .ok()
                 .ok_or(Error::DhtDead)?;
+            queued = true;
         }
 
-        Ok(count)
+        // Register under the read lock. notify_waiters covers futures created
+        // before the write even if the lookup hasn't polled them yet.
+        Ok((!queued).then(|| table.contact_available.clone().notified_owned()))
     }
 }
 
