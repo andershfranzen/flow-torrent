@@ -22,10 +22,7 @@ impl App {
             .as_id20()
             .ok_or_else(|| anyhow::anyhow!("Flow currently supports v1 and hybrid magnets only"))?;
         let key = hash.as_string();
-        if let Some(h) = jobs(&self.session)
-            .into_iter()
-            .find(|h| h.info_hash() == hash)
-        {
+        if let Some(h) = self.session.get(hash.into()) {
             self.details(h);
             return Ok(());
         }
@@ -96,7 +93,7 @@ impl App {
             let weak = block.downgrade();
             let abort = task.abort_handle();
             let active = active.clone();
-            move || {
+            move |tick| {
                 active.set(false);
                 abort.abort();
                 if let Some(row) = weak.upgrade()
@@ -104,7 +101,7 @@ impl App {
                 {
                     app.lookups.remove(&row);
                     app.pending.borrow_mut().remove(&key);
-                    app.refresh(false);
+                    app.refresh(tick);
                 }
             }
         });
@@ -118,21 +115,29 @@ impl App {
         let app = self.clone();
         let dismiss = close.clone();
         let original = source.clone();
-        let ready = Rc::new(Cell::new(false));
-        let resolved = ready.clone();
-        extra.connect_clicked(move|_|{
-            let confirm=gtk::AlertDialog::builder()
+        let can_retry = active.clone();
+        extra.connect_clicked(move |_| {
+            let confirm = gtk::AlertDialog::builder()
                 .message("Share this info hash with OpenTrackr?")
                 .detail("The public tracker at tracker.opentrackr.org will see your IP address and this torrent’s info hash. Flow will keep using this tracker for the transfer. Only use this for public torrents.")
-                .cancel_button(0).default_button(0).build();
-            confirm.set_buttons(&["Cancel","Use tracker"]);
-            let app=app.clone();let original=original.clone();let dismiss=dismiss.clone();let resolved=resolved.clone();
-            glib::spawn_future_local(async move{
-                if confirm.choose_future(Some(&app.win)).await==Ok(1) && !resolved.get(){
-                    match with_public_tracker(&original){
-                        Ok(link)=>{dismiss();if let Err(e)=app.lookup(link, review){error(&app.win,e)}},
-                        Err(e)=>error(&app.win,e)
-                    }
+                .cancel_button(0)
+                .default_button(0)
+                .build();
+            confirm.set_buttons(&["Cancel", "Use tracker"]);
+            let app = app.clone();
+            let original = original.clone();
+            let dismiss = dismiss.clone();
+            let can_retry = can_retry.clone();
+            glib::spawn_future_local(async move {
+                // A lookup can resolve or be dismissed while the prompt is open.
+                if confirm.choose_future(Some(&app.win)).await != Ok(1) || !can_retry.get() {
+                    return;
+                }
+                if let Err(e) = with_public_tracker(&original).and_then(|link| {
+                    dismiss(false);
+                    app.lookup(link, review)
+                }) {
+                    error(&app.win, e)
                 }
             });
         });
@@ -141,38 +146,35 @@ impl App {
         let dismiss = close.clone();
         let edit = source.clone();
         let edit_button = button("Edit link", move || {
-            dismiss();
+            dismiss(false);
             app.source_dialog(edit.clone(), false, review);
         });
         actions.append(&edit_button);
         let dismiss = close.clone();
-        let cancel = button("Cancel", move || dismiss());
+        let cancel = button("Cancel", move || dismiss(false));
         cancel.add_css_class("flat");
         actions.append(&cancel);
         let app = self.clone();
-        let running = active.clone();
         let detail = note.clone();
         let state = status.clone();
+        let mut sources = vec![];
+        if app.lan_enabled {
+            sources.push("LAN".into())
+        }
+        if direct > 0 {
+            sources.push(format!("{direct} direct"))
+        }
+        sources.push(match trackers {
+            0 => "No trackers".into(),
+            1 => "1 tracker".into(),
+            n => format!("{n} trackers"),
+        });
+        let sources = sources.join("  ·  ");
         let update = move || {
-            if !running.get() {
-                return glib::ControlFlow::Break;
-            }
             let elapsed = started.elapsed().as_secs();
-            let nodes = responsive_nodes(&app.session);
-            let mut sources = vec![];
-            if let Some((good, total)) = nodes {
-                sources.push(format!("DHT {good}/{total} responsive"))
-            }
-            if app.lan_enabled {
-                sources.push("LAN".into())
-            }
-            if direct > 0 {
-                sources.push(format!("{direct} direct"))
-            }
-            sources.push(match trackers {
-                0 => "No trackers".into(),
-                1 => "1 tracker".into(),
-                n => format!("{n} trackers"),
+            let nodes = app.nodes.get();
+            let dht = nodes.map_or_else(String::new, |(good, total)| {
+                format!("DHT {good}/{total} responsive  ·  ")
             });
             let (replies, peers, refreshes) =
                 progress.as_ref().map(|p| p.counts()).unwrap_or_default();
@@ -181,10 +183,7 @@ impl App {
             } else {
                 "Finding peers"
             };
-            state.set_label(&format!(
-                "{phase}  ·  {elapsed}s  ·  {}",
-                sources.join("  ·  ")
-            ));
+            state.set_label(&format!("{phase}  ·  {elapsed}s  ·  {dht}{sources}"));
             let progress_text;
             let message = if peers > 0 {
                 progress_text = format!(
@@ -217,30 +216,29 @@ impl App {
             glib::ControlFlow::Continue
         };
         let _ = update();
-        glib::timeout_add_seconds_local(1, update);
+        let timer = glib::timeout_add_seconds_local(1, update);
         let app = self.clone();
         glib::spawn_future_local(async move {
             let result = task.await;
-            if !active.replace(false) {
+            timer.remove();
+            if !active.get() {
                 return;
             }
             spin.stop();
             spin.set_visible(false);
             cancel.set_label("Dismiss");
-            primary.set_visible(true);
             match result.map_err(anyhow::Error::from).and_then(|r| r) {
                 Ok(meta) => {
-                    ready.set(true);
+                    active.set(false);
                     extra.set_visible(false);
                     let meta = Arc::new(meta);
                     if review {
-                        close();
+                        close(false);
                         app.review(meta);
                         return;
                     }
                     // Commit via the same paused queue as watched-folder imports.
                     // Queue promotion enforces the slot limit even for simultaneous pastes.
-                    primary.set_visible(false);
                     cancel.set_visible(false);
                     edit_button.set_visible(false);
                     status.set_label("Adding transfer…");
@@ -262,8 +260,7 @@ impl App {
                         Ok(job) => {
                             let key = job.info_hash().as_string();
                             app.change(|cfg| cfg.queue.push(key));
-                            close();
-                            app.refresh(true);
+                            close(true);
                         }
                         Err(e) => {
                             status.remove_css_class("mint");
@@ -274,7 +271,7 @@ impl App {
                             primary.set_label("Review files");
                             primary.set_visible(true);
                             primary.connect_clicked(move |_| {
-                                close();
+                                close(false);
                                 app.review(meta.clone());
                             });
                         }
@@ -284,9 +281,10 @@ impl App {
                     status.remove_css_class("mint");
                     status.add_css_class("danger");
                     status.set_label("Couldn’t retrieve the file list");
+                    primary.set_visible(true);
                     note.set_label(&format!("{e:#}"));
                     primary.connect_clicked(move |_| {
-                        close();
+                        close(false);
                         if let Err(e) = app.lookup(source.clone(), review) {
                             error(&app.win, e)
                         }

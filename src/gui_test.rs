@@ -130,18 +130,66 @@ fn dashboard() -> Result<()> {
         samples >= 5,
         "graph should sample independently of the row refresh"
     );
-    a.query.set_text("Alpine");
-    a.refresh(false);
-    assert_eq!(
+    let alpine = jobs(&s).into_iter().find(|h| h.is_paused()).unwrap();
+    let id = alpine.id();
+    let key = alpine.info_hash().as_string();
+    let alpine_row = a.rows.borrow()[&id].base.clone();
+    let visible_count = || {
         a.rows
             .borrow()
             .values()
             .filter(|r| r.base.is_visible())
-            .count(),
-        1
-    );
-    a.query.set_text("");
+            .count()
+    };
+    for query in ["Alpine", "MAPS", &key.to_uppercase()] {
+        a.query.set_text(query);
+        a.refresh(false);
+        assert_eq!(visible_count(), 1);
+        assert!(alpine_row.is_visible());
+    }
+    a.select(id);
+    assert!(alpine_row.has_css_class("selected"));
+    a.query.set_text("Terrain data");
     a.refresh(false);
+    assert_eq!(visible_count(), 0);
+    assert_eq!(a.selected.get(), None);
+    assert!(!alpine_row.has_css_class("selected"));
+    a.cfg
+        .borrow_mut()
+        .tags
+        .insert(key.clone(), "Terrain data".into());
+    a.refresh(false);
+    assert_eq!(
+        visible_count(),
+        1,
+        "tag edit should update the current search"
+    );
+    a.cfg.borrow_mut().tags.insert(key.clone(), "Maps".into());
+    a.query.set_text("");
+    a.cfg.borrow_mut().queue.push(key);
+    a.filter.set(4);
+    a.refresh(false);
+    assert_eq!(visible_count(), 1);
+    assert_eq!(
+        a.rows.borrow()[&id].toggle.icon_name().as_deref(),
+        Some("media-playback-stop-symbolic")
+    );
+    a.cfg.borrow_mut().queue.clear();
+    a.filter.set(0);
+    a.sort.set_selected(1);
+    assert!(alpine_row.prev_sibling().is_none());
+    assert_eq!(
+        a.rows.borrow()[&id].toggle.icon_name().as_deref(),
+        Some("media-playback-start-symbolic")
+    );
+    a.sort.set_selected(2);
+    let largest = jobs(&s)
+        .into_iter()
+        .max_by_key(|h| h.stats().total_bytes)
+        .unwrap();
+    assert!(a.rows.borrow()[&largest.id()].base.prev_sibling().is_none());
+    a.sort.set_selected(0);
+    assert_eq!(visible_count(), 5);
     if let Ok(path) = std::env::var("FLOW_CAPTURE") {
         for i in 0..std::env::var("FLOW_SECONDS")
             .ok()
@@ -232,8 +280,10 @@ fn dashboard() -> Result<()> {
         .unwrap()
         .downcast::<gtk::MenuButton>()
         .unwrap();
+    assert!(menu.popover().is_none());
     menu.popup();
     pump(350);
+    assert!(menu.popover().is_some_and(|p| p.is_visible()));
     capture("actions", 1140, 740);
     menu.popdown();
     pump(250);
@@ -358,6 +408,57 @@ fn dashboard() -> Result<()> {
             .find(|window| window.is_visible() && window.is_modal())
             .unwrap();
         capture(kind, popup.width() + 10, popup.height() + 10);
+        let widgets = || descendants(popup.upcast_ref());
+        let tab = |name| {
+            widgets()
+                .into_iter()
+                .filter_map(|obj| obj.downcast::<gtk::ToggleButton>().ok())
+                .find(|b| b.tooltip_text().as_deref() == Some(name))
+                .unwrap()
+                .emit_clicked();
+            pump(250);
+        };
+        if kind == "details" {
+            assert!(!widgets().iter().any(|w| w.has_css_class("filebox")));
+            tab("Files");
+        }
+        let filebox = widgets()
+            .into_iter()
+            .find(|w| w.has_css_class("filebox"))
+            .unwrap();
+        let file = descendants(&filebox)
+            .into_iter()
+            .find_map(|obj| obj.downcast::<gtk::CheckButton>().ok())
+            .unwrap();
+        assert!(file.is_active());
+        for (text, selected) in [("None", false), ("All", true)] {
+            let buttons: Vec<_> = widgets()
+                .into_iter()
+                .filter_map(|obj| obj.downcast::<Button>().ok())
+                .collect();
+            buttons
+                .iter()
+                .find(|b| b.label().as_deref() == Some(text))
+                .unwrap()
+                .emit_clicked();
+            assert_eq!(file.is_active(), selected);
+            if kind == "review" {
+                let add = buttons
+                    .iter()
+                    .find(|b| b.label().is_some_and(|l| l.starts_with("Add transfer")))
+                    .unwrap();
+                assert_eq!(add.is_sensitive(), selected);
+            }
+        }
+        if kind == "details" {
+            tab("Peers");
+            assert!(
+                widgets()
+                    .iter()
+                    .filter_map(|w| w.downcast_ref::<Label>())
+                    .any(|l| l.is_mapped() && l.is_selectable() && !l.text().is_empty())
+            );
+        }
         popup.close();
         pump(250);
     }
@@ -523,6 +624,90 @@ fn dashboard() -> Result<()> {
     a.refresh(false);
     pump(1500);
     capture("magnet-ready", 1100, 720);
+    win.close();
+    Ok(())
+}
+
+// Time the synchronous work GTK has to finish before it can draw another frame.
+// Keep the session local, paused and deterministic across runs.
+#[test]
+#[ignore = "Run with make perf-test"]
+fn transfer_list_benchmark() -> Result<()> {
+    use std::time::Instant;
+
+    let rt = tokio::runtime::Runtime::new()?;
+    let _enter = rt.enter();
+    let tmp = tempfile::tempdir()?;
+    let folder = tmp.path().join("client");
+    let mut cfg = Config {
+        folder: folder.clone(),
+        dht: false,
+        lan: false,
+        ..Default::default()
+    };
+    let s = rt.block_on(Session::new_with_opts(
+        folder.clone(),
+        SessionOptions {
+            dht: None,
+            listen: None,
+            disable_local_service_discovery: true,
+            disable_trackers: true,
+            ..Default::default()
+        },
+    ))?;
+    const COUNT: usize = 250;
+    rt.block_on(async {
+        for i in 0..COUNT {
+            let path = tmp.path().join(format!("Sample {i:03}"));
+            fs::write(&path, i.to_le_bytes())?;
+            let meta = path.with_extension("torrent");
+            create(path, meta.clone(), vec![]).await?;
+            let r = inspect(s.clone(), meta.display().to_string()).await?;
+            cfg.queue.push(r.info_hash.as_string());
+            let h = add(s.clone(), Arc::new(r), folder.clone(), vec![0], true, false).await?;
+            h.wait_until_initialized().await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })?;
+    let app = gtk::Application::builder()
+        .application_id("io.flowtorrent.Benchmark")
+        .build();
+    app.register(gio::Cancellable::NONE)?;
+    let win = gtk::ApplicationWindow::builder()
+        .application(&app)
+        .default_width(1140)
+        .default_height(740)
+        .build();
+    let start = Instant::now();
+    let a = build(&win, s, cfg);
+    eprintln!(
+        "{COUNT} queued transfers, build and present: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(a.rows.borrow().len(), COUNT);
+    for (query, expected) in [("", COUNT), ("sample 12", 10), ("no matches", 0)] {
+        a.query.set_text(query);
+        a.refresh(false);
+        assert_eq!(
+            a.rows
+                .borrow()
+                .values()
+                .filter(|r| r.base.is_visible())
+                .count(),
+            expected
+        );
+        let mut times = Vec::new();
+        for _ in 0..101 {
+            let start = Instant::now();
+            a.refresh(false);
+            times.push(start.elapsed());
+        }
+        times.sort_unstable();
+        eprintln!(
+            "refresh {query:?} median {:?}, p95 {:?}",
+            times[50], times[95]
+        );
+    }
     win.close();
     Ok(())
 }

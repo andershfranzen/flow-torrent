@@ -9,18 +9,17 @@ fn motion(w: &impl IsA<gtk::Widget>) -> bool {
     w.is_mapped() && w.settings().is_gtk_enable_animations()
 }
 // Use the frame clock only while the value is changing.
-fn ease(w: &impl IsA<gtk::Widget>, ms: i64, f: impl Fn(f64) + 'static) {
+fn ease<W: IsA<gtk::Widget>>(w: &W, ms: i64, f: impl Fn(&W, f64) + 'static) {
     if !motion(w) {
-        f(1.);
+        f(w, 1.);
         return;
     }
-    let begin = Cell::new(None);
-    w.add_tick_callback(move |_, clock| {
+    let begin = std::cell::OnceCell::new();
+    w.add_tick_callback(move |widget, clock| {
         let now = clock.frame_time();
-        let start = begin.get().unwrap_or(now);
-        begin.set(Some(start));
+        let start = *begin.get_or_init(|| now);
         let t = ((now - start) as f64 / (ms * 1000) as f64).clamp(0., 1.);
-        f(1. - (1. - t).powi(3));
+        f(widget, 1. - (1. - t).powi(3));
         if t >= 1. {
             glib::ControlFlow::Break
         } else {
@@ -29,15 +28,7 @@ fn ease(w: &impl IsA<gtk::Widget>, ms: i64, f: impl Fn(f64) + 'static) {
     });
 }
 pub fn fade(w: &impl IsA<gtk::Widget>) {
-    if !motion(w) {
-        return;
-    }
-    let weak = w.downgrade();
-    ease(w, 170, move |t| {
-        if let Some(w) = weak.upgrade() {
-            w.set_opacity(0.35 + 0.65 * t)
-        }
-    });
+    ease(w, 170, |w, t| w.set_opacity(0.35 + 0.65 * t));
 }
 pub struct Meter {
     pub widget: gtk::ProgressBar,
@@ -57,16 +48,13 @@ impl Meter {
             return;
         }
         let start = self.widget.fraction();
-        let weak = self.widget.downgrade();
-        let latest = self.target.clone();
-        if prev < 0. || start > end {
+        if prev < 0. || start >= end {
             self.widget.set_fraction(end);
             return;
         }
-        ease(&self.widget, 360, move |t| {
-            if latest.get() == end
-                && let Some(bar) = weak.upgrade()
-            {
+        let latest = self.target.clone();
+        ease(&self.widget, 360, move |bar, t| {
+            if latest.get() == end {
                 bar.set_fraction(start + (end - start) * t)
             }
         });
@@ -100,9 +88,48 @@ impl Rates {
     }
 }
 
+#[derive(Default)]
+struct HistorySamples {
+    values: VecDeque<(Instant, u64)>,
+    peak: u64,
+}
+
+impl HistorySamples {
+    // Update the scale at sample time, once for all animation frames.
+    fn push(&mut self, now: Instant, value: u64) -> bool {
+        let was_active = self.peak != 0;
+        let mut expired_peak = false;
+        while let Some(&(at, old)) = self.values.front() {
+            if now - at <= HISTORY + RATE_INTERVAL {
+                break;
+            }
+            expired_peak |= old == self.peak;
+            self.values.pop_front();
+        }
+        if expired_peak && value < self.peak {
+            self.peak = self.values.iter().map(|&(_, v)| v).max().unwrap_or(0);
+        }
+        self.peak = self.peak.max(value);
+        if self.peak == 0 {
+            // Keep a baseline for the next burst without animating a flat graph.
+            self.values.clear();
+        }
+        self.values.push_back((now, value));
+        was_active || self.peak != 0
+    }
+
+    fn animating(&self) -> bool {
+        self.peak > 0
+            && self
+                .values
+                .back()
+                .is_some_and(|&(at, _)| at.elapsed() < RATE_INTERVAL)
+    }
+}
+
 pub struct History {
     pub widget: DrawingArea,
-    samples: Rc<RefCell<VecDeque<(Instant, u64)>>>,
+    samples: Rc<RefCell<HistorySamples>>,
     animating: Rc<Cell<bool>>,
 }
 impl History {
@@ -110,12 +137,12 @@ impl History {
         let widget = DrawingArea::new();
         widget.set_content_height(44);
         flex(&widget);
-        let samples = Rc::new(RefCell::new(VecDeque::<(Instant, u64)>::new()));
+        let samples = Rc::new(RefCell::new(HistorySamples::default()));
         let values = samples.clone();
         widget.set_tooltip_text(Some("Transfer speed over the last 48 seconds"));
         widget.set_draw_func(move |widget, c, w, h| {
             let s = values.borrow();
-            let peak = s.iter().map(|&(_, v)| v).max().unwrap_or(0);
+            let peak = s.peak;
             let width = w as f64;
             let height = h as f64;
             let baseline = height - 4.;
@@ -146,15 +173,20 @@ impl History {
             let mut px = 0.;
             let mut py = baseline;
             c.move_to(px, py);
-            for &(at, value) in s.iter() {
+            let vertical_scale = (height - 9.) / peak as f64;
+            for &(at, value) in &s.values {
                 let x = right - (now.duration_since(at).as_secs_f64() - lag) * scale;
-                let y = baseline - (height - 9.) * value as f64 / peak as f64;
+                let y = baseline - vertical_scale * value as f64;
                 if x > right {
                     py += (y - py) * ((right - px) / (x - px)).clamp(0., 1.);
                     break;
                 }
-                let mid = (px + x) / 2.;
-                c.curve_to(mid, py, mid, y, x, y);
+                if y == py {
+                    c.line_to(x, y);
+                } else {
+                    let mid = (px + x) / 2.;
+                    c.curve_to(mid, py, mid, y, x, y);
+                }
                 px = x;
                 py = y;
             }
@@ -183,41 +215,22 @@ impl History {
     }
     #[cfg(test)]
     pub fn sample_count(&self) -> usize {
-        self.samples.borrow().len()
+        self.samples.borrow().values.len()
     }
     pub fn push(&self, now: Instant, value: u64) {
-        let mut samples = self.samples.borrow_mut();
-        let idle = samples.len() <= 1 && samples.back().is_none_or(|&(_, v)| v == 0);
-        while samples
-            .front()
-            .is_some_and(|&(at, _)| now - at > HISTORY + RATE_INTERVAL)
-        {
-            samples.pop_front();
-        }
-        samples.push_back((now, value));
-        if value == 0 && samples.iter().all(|&(_, v)| v == 0) {
-            samples.clear();
-            samples.push_back((now, 0));
-            if !idle {
-                self.widget.queue_draw();
-            }
+        if !self.samples.borrow_mut().push(now, value) || self.animating.get() {
             return;
         }
-        drop(samples);
-        self.widget.queue_draw();
-        if !motion(&self.widget) || self.animating.replace(true) {
+        if !motion(&self.widget) {
+            self.widget.queue_draw();
             return;
         }
+        self.animating.set(true);
         let values = self.samples.clone();
         let active = self.animating.clone();
         self.widget.add_tick_callback(move |widget, _| {
             widget.queue_draw();
-            if !motion(widget)
-                || values
-                    .borrow()
-                    .back()
-                    .is_none_or(|&(at, _)| at.elapsed() >= RATE_INTERVAL)
-            {
+            if !values.borrow().animating() || !motion(widget) {
                 active.set(false);
                 glib::ControlFlow::Break
             } else {
@@ -234,25 +247,38 @@ pub fn menu_item(
     key: &str,
     run: impl Fn() + 'static,
 ) -> Button {
+    menu_item_parts(popover, icon, text, key, run).0
+}
+
+fn menu_item_parts(
+    popover: &gtk::Popover,
+    icon: &str,
+    text: &str,
+    key: &str,
+    run: impl Fn() + 'static,
+) -> (Button, gtk::Image, Label) {
     let pop = popover.downgrade();
-    let b = button("", move || {
+    let button = Button::new();
+    button.connect_clicked(move |_| {
         if let Some(p) = pop.upgrade() {
             p.popdown()
         }
         run()
     });
-    b.add_css_class("menuitem");
+    button.add_css_class("menuitem");
     let line = panel(false, 12);
-    line.append(&gtk::Image::from_icon_name(icon));
-    let l = label(text, "");
-    flex(&l);
-    line.append(&l);
+    let image = gtk::Image::from_icon_name(icon);
+    line.append(&image);
+    let title = label(text, "");
+    flex(&title);
+    line.append(&title);
     if !key.is_empty() {
         line.append(&label(key, "dim"))
     }
-    b.set_child(Some(&line));
-    b
+    button.set_child(Some(&line));
+    (button, image, title)
 }
+
 pub fn transfer_menu(a: &Ui, h: &Job) -> gtk::MenuButton {
     let menu = gtk::MenuButton::builder()
         .icon_name("view-more-symbolic")
@@ -260,35 +286,54 @@ pub fn transfer_menu(a: &Ui, h: &Job) -> gtk::MenuButton {
         .valign(gtk::Align::Center)
         .build();
     menu.add_css_class("more");
+    // Most rows never open a menu. Build its widget tree on first use.
+    let app = Rc::downgrade(a);
+    let job = h.clone();
+    menu.set_create_popup_func(move |menu| {
+        if menu.popover().is_none()
+            && let Some(app) = app.upgrade()
+        {
+            menu.set_popover(Some(&transfer_popover(&app, &job)));
+        }
+    });
+    menu
+}
+
+fn transfer_popover(a: &Ui, h: &Job) -> gtk::Popover {
     let pop = gtk::Popover::new();
     pop.set_has_arrow(false);
     pop.set_halign(gtk::Align::End);
     let list = panel(true, 2);
     list.set_width_request(215);
     pop.set_child(Some(&list));
-    menu.set_popover(Some(&pop));
-    let app = a.clone();
-    let job = h.clone();
+    let action = |run: fn(&Ui, Job)| {
+        let app = Rc::downgrade(a);
+        let job = h.clone();
+        move || {
+            if let Some(app) = app.upgrade() {
+                run(&app, job.clone())
+            }
+        }
+    };
     list.append(&menu_item(
         &pop,
         "dialog-information-symbolic",
         "Details & files",
         "Enter",
-        move || app.details(job.clone()),
+        action(App::details),
     ));
-    let app = a.clone();
-    let job = h.clone();
-    let toggle = menu_item(
+    let (toggle, image, title) = menu_item_parts(
         &pop,
         "media-playback-pause-symbolic",
         "Pause",
         "Space",
-        move || app.toggle(job.clone()),
+        action(App::toggle),
     );
     list.append(&toggle);
     let job = h.clone();
-    let app = a.clone();
+    let app = Rc::downgrade(a);
     pop.connect_show(move |_| {
+        let Some(app) = app.upgrade() else { return };
         let queued = app
             .cfg
             .borrow()
@@ -301,71 +346,50 @@ pub fn transfer_menu(a: &Ui, h: &Job) -> gtk::MenuButton {
         } else {
             ("Pause", "media-playback-pause-symbolic")
         };
-        let line = toggle.child().unwrap();
-        let image = line
-            .first_child()
-            .unwrap()
-            .downcast::<gtk::Image>()
-            .unwrap();
         image.set_icon_name(Some(icon));
-        image
-            .next_sibling()
-            .unwrap()
-            .downcast::<Label>()
-            .unwrap()
-            .set_label(text);
+        title.set_label(text);
     });
-    let uri = gio::File::for_path(h.output_folder()).uri();
-    let win = a.win.clone();
     list.append(&menu_item(
         &pop,
         "folder-open-symbolic",
         "Open folder",
         "",
-        move || {
+        action(|app, job| {
+            let uri = gio::File::for_path(job.output_folder()).uri();
             if let Err(e) = gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE)
             {
-                error(&win, e)
+                error(&app.win, e)
             }
-        },
+        }),
     ));
-    let app = a.clone();
-    let job = h.clone();
     list.append(&menu_item(
         &pop,
         "insert-link-symbolic",
         "Copy magnet link",
         "",
-        move || {
-            gdk::Display::default()
-                .unwrap()
-                .clipboard()
-                .set_text(&magnet(&job));
+        action(|app, job| {
+            WidgetExt::clipboard(&app.win).set_text(&magnet(&job));
             app.notify("Magnet link copied")
-        },
+        }),
     ));
-    let app = a.clone();
-    let job = h.clone();
     list.append(&menu_item(
         &pop,
         "document-save-as-symbolic",
         "Export torrent…",
         "",
-        move || app.export(job.clone()),
+        action(App::export),
     ));
     list.append(&gtk::Separator::new(Horizontal));
-    let app = a.clone();
-    let job = h.clone();
     let remove = menu_item(
         &pop,
         "user-trash-symbolic",
         "Remove…",
         "Delete",
-        move || app.remove(job.clone()),
+        action(App::remove),
     );
     remove.add_css_class("danger");
     list.append(&remove);
-    menu
+    pop
 }
 
 pub fn pages(p: &Panel, titles: &[&str]) -> gtk::Stack {
@@ -520,6 +544,24 @@ impl StatusIcon {
 #[cfg(test)]
 mod rate_tests {
     use super::*;
+    #[test]
+    fn history_rescales_and_stops_after_the_last_nonzero_sample() {
+        let start = Instant::now();
+        let mut samples = HistorySamples::default();
+        assert!(!samples.push(start, 0));
+        assert!(samples.push(start + RATE_INTERVAL, 100));
+        assert!(samples.push(start + RATE_INTERVAL * 2, 50));
+        assert_eq!(samples.peak, 100);
+        let later = start + HISTORY + RATE_INTERVAL * 3;
+        assert!(samples.push(later, 0));
+        assert_eq!(samples.peak, 50);
+        assert!(samples.push(later + RATE_INTERVAL, 0));
+        assert_eq!(samples.peak, 0);
+        assert!(!samples.animating());
+        assert!(!samples.push(later + RATE_INTERVAL * 2, 0));
+        assert_eq!(samples.values.len(), 1);
+    }
+
     #[test]
     fn rates_track_real_time_and_expire_when_idle() {
         let start = Instant::now();

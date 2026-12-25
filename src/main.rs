@@ -4,10 +4,11 @@ mod dialogs;
 mod discovery;
 mod engine;
 mod preferences;
+mod transfers;
 use anyhow::Result;
 use engine::*;
 use gtk::{Box as Panel, Button, Label, Orientation::*, Window, gdk, gio, glib, prelude::*};
-use librqbit::{Session, TorrentStatsState as State};
+use librqbit::Session;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
@@ -16,6 +17,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use transfers::Row;
 
 fn panel(vertical: bool, gap: i32) -> Panel {
     Panel::new(if vertical { Vertical } else { Horizontal }, gap)
@@ -40,8 +42,8 @@ fn button(s: &str, action: impl Fn() + 'static) -> Button {
     b
 }
 fn icon(name: &str, tip: &str, action: impl Fn() + 'static) -> Button {
-    let b = button("", action);
-    b.set_icon_name(name);
+    let b = Button::from_icon_name(name);
+    b.connect_clicked(move |_| action());
     b.set_tooltip_text(Some(tip));
     b.add_css_class("flat");
     b
@@ -94,6 +96,7 @@ struct App {
     lookups: Panel,
     pending: RefCell<std::collections::HashSet<String>>,
     lan_enabled: bool,
+    nodes: Cell<Option<(usize, usize)>>,
     empty: Panel,
     rows: RefCell<HashMap<usize, Row>>,
     selected: Cell<Option<usize>>,
@@ -107,141 +110,6 @@ struct App {
     footer: Label,
     monitor: RefCell<Option<gio::FileMonitor>>,
     busy: Cell<bool>,
-    finished: RefCell<HashMap<String, bool>>,
-}
-struct Row {
-    identity: Panel,
-    stats: Panel,
-    progress: Panel,
-    actions: Panel,
-    base: Panel,
-    name: Label,
-    sub: Label,
-    bar: Meter,
-    percent: Label,
-    status: Label,
-    speed: Label,
-    time: Label,
-    toggle: Button,
-    badge: StatusIcon,
-}
-impl Row {
-    fn adapt(&self, width: i32) {
-        let compact = width < 760;
-        self.base
-            .set_orientation(if compact { Vertical } else { Horizontal });
-        self.base.set_spacing(if compact { 8 } else { 15 });
-        self.progress.set_width_request(if compact {
-            -1
-        } else {
-            (width * 28 / 100).clamp(170, 500)
-        });
-        self.progress.set_hexpand(compact);
-        self.stats.set_spacing(if compact { 9 } else { 15 });
-        self.badge.widget.set_visible(width >= 355);
-        if compact && self.actions.parent().as_ref() != Some(self.identity.upcast_ref()) {
-            self.base.remove(&self.actions);
-            self.identity.append(&self.actions);
-        } else if !compact && self.actions.parent().as_ref() != Some(self.base.upcast_ref()) {
-            self.identity.remove(&self.actions);
-            self.base.append(&self.actions);
-        }
-        self.stats
-            .set_orientation(if width < 315 { Vertical } else { Horizontal });
-        self.speed.set_xalign(if width < 315 { 0. } else { 1. });
-        self.time.set_xalign(if width < 315 { 0. } else { 1. });
-    }
-    fn new(a: &Ui, h: &Job) -> Self {
-        let base = panel(false, 15);
-        base.add_css_class("row");
-        let badge = StatusIcon::new();
-        let identity = panel(false, 12);
-        flex(&identity);
-        base.append(&identity);
-        let stats = panel(false, 15);
-        base.append(&stats);
-        let actions = panel(false, 6);
-        base.append(&actions);
-        identity.append(&badge.widget);
-        let texts = panel(true, 4);
-        flex(&texts);
-        let name = label(&h.name().unwrap_or_default(), "heading");
-        clip(&name);
-        name.set_tooltip_text(Some(&name.text()));
-        let sub = label("", "dim");
-        clip(&sub);
-        texts.append(&name);
-        texts.append(&sub);
-        identity.append(&texts);
-        let progress = panel(true, 8);
-        progress.set_width_request(290);
-        progress.set_hexpand(false);
-        progress.set_valign(gtk::Align::Center);
-        let top = panel(false, 5);
-        let status = label("", "dim");
-        flex(&status);
-        let percent = label("", "");
-        top.append(&status);
-        top.append(&percent);
-        progress.append(&top);
-        let bar = Meter::new();
-        progress.append(&bar.widget);
-        stats.append(&progress);
-        let right = panel(true, 4);
-        right.set_width_request(114);
-        let speed = label("", "");
-        let time = label("", "dim");
-        speed.set_xalign(1.);
-        time.set_xalign(1.);
-        right.append(&speed);
-        right.append(&time);
-        stats.append(&right);
-        let click = gtk::GestureClick::new();
-        let app = a.clone();
-        let job = h.clone();
-        click.connect_released(move |_, n, _, _| {
-            app.selected.set(Some(job.id()));
-            app.refresh(false);
-            if n == 2 {
-                app.details(job.clone())
-            }
-        });
-        base.add_controller(click);
-        let app = a.clone();
-        let job = h.clone();
-        let toggle = icon(
-            "media-playback-pause-symbolic",
-            "Pause or resume",
-            move || app.toggle(job.clone()),
-        );
-        actions.append(&toggle);
-        let menu = transfer_menu(a, h);
-        let right_click = gtk::GestureClick::new();
-        right_click.set_button(3);
-        let target = menu.clone();
-        right_click.connect_released(move |_, _, _, _| target.popup());
-        base.add_controller(right_click);
-        actions.append(&menu);
-        base.connect_map(fade);
-        let row = Self {
-            identity,
-            stats,
-            progress,
-            actions,
-            base,
-            name,
-            sub,
-            bar,
-            percent,
-            status,
-            speed,
-            time,
-            toggle,
-            badge,
-        };
-        row.adapt(a.win.width());
-        row
-    }
 }
 impl App {
     fn notify(self: &Ui, text: &str) {
@@ -312,7 +180,7 @@ impl App {
                 &a.win,
                 async move {
                     let r = inspect(s.clone(), path.display().to_string()).await?;
-                    if jobs(&s).iter().any(|h| h.info_hash() == r.info_hash) {
+                    if s.get(r.info_hash.into()).is_some() {
                         return Ok(None);
                     }
                     let count = r.info.iter_file_details().count();
@@ -371,285 +239,6 @@ impl App {
             },
             move |_| a.refresh(false),
         );
-    }
-    fn refresh(self: &Ui, tick: bool) {
-        let cfg = self.cfg.borrow();
-        let mut all = jobs(&self.session)
-            .into_iter()
-            .map(|h| {
-                let st = h.stats();
-                (h, st)
-            })
-            .collect::<Vec<_>>();
-        all.sort_by_key(|(h, _)| h.id());
-        match self.sort.selected() {
-            1 => all.sort_by_cached_key(|(h, _)| h.name().unwrap_or_default().to_lowercase()),
-            2 => all.sort_by_key(|(_, st)| std::cmp::Reverse(st.total_bytes)),
-            3 => all.sort_by_key(|(_, st)| {
-                std::cmp::Reverse(st.live.as_ref().map_or(0, |l| l.download_speed.as_bytes()))
-            }),
-            _ => all.reverse(),
-        }
-        let mut rows = self.rows.borrow_mut();
-        rows.retain(|id, r| {
-            if self.session.get((*id).into()).is_none() {
-                self.list.remove(&r.base);
-                false
-            } else {
-                true
-            }
-        });
-        let query = self.query.text().to_lowercase();
-        let (mut active, mut seed, mut peers, mut done, mut total, mut visible) =
-            (0, 0, 0, 0, 0, 0);
-        let mut prev = None;
-        let mut selected_visible = false;
-        for (h, st) in &all {
-            let key = h.info_hash().as_string();
-            let tag = cfg.tags.get(&key).cloned().unwrap_or_default();
-            let queued = cfg.queue.iter().position(|k| k == &key);
-            let (d, u, p) = st
-                .live
-                .as_ref()
-                .map(|l| {
-                    (
-                        l.download_speed.as_bytes(),
-                        l.upload_speed.as_bytes(),
-                        l.snapshot.peer_stats.live,
-                    )
-                })
-                .unwrap_or_default();
-            peers += p;
-            done += st.progress_bytes;
-            total += st.total_bytes;
-            let paused = h.is_paused();
-            let received = st.live.as_ref().map_or(0, |l| l.snapshot.fetched_bytes);
-            let connecting = st
-                .live
-                .as_ref()
-                .map_or(0, |l| l.snapshot.peer_stats.connecting);
-            let state = match st.state {
-                State::Error => "Error",
-                State::Initializing { .. } => "Checking",
-                State::Paused if queued.is_some() => "Queued",
-                State::Paused => "Paused",
-                State::Live if st.finished => {
-                    seed += 1;
-                    "Seeding"
-                }
-                State::Live => {
-                    active += 1;
-                    if d > 0 {
-                        "Downloading"
-                    } else if p > 0 {
-                        "Waiting for data"
-                    } else if connecting > 0 {
-                        "Connecting"
-                    } else {
-                        "Finding peers"
-                    }
-                }
-            };
-            if tick
-                && matches!(st.state, State::Live | State::Paused)
-                && self.finished.borrow_mut().insert(key.clone(), st.finished) == Some(false)
-                && st.finished
-            {
-                let n = gio::Notification::new("Download complete");
-                n.set_body(h.name().as_deref());
-                self.win.application().unwrap().send_notification(None, &n);
-            }
-            let row = rows.entry(h.id()).or_insert_with(|| {
-                let r = Row::new(self, h);
-                self.list.append(&r.base);
-                r
-            });
-            let show = match self.filter.get() {
-                1 => st.live.is_some(),
-                2 => paused,
-                3 => st.finished,
-                4 => queued.is_some(),
-                _ => true,
-            } && (query.is_empty()
-                || format!("{} {} {}", row.name.text(), tag, key)
-                    .to_lowercase()
-                    .contains(&query));
-            row.base.set_visible(show);
-            if !show {
-                continue;
-            }
-            visible += 1;
-            if row.base.prev_sibling() != prev {
-                self.list.reorder_child_after(&row.base, prev.as_ref())
-            }
-            prev = Some(row.base.clone().upcast::<gtk::Widget>());
-            if self.selected.get() == Some(h.id()) {
-                selected_visible = true;
-                row.base.add_css_class("selected")
-            } else {
-                row.base.remove_css_class("selected")
-            }
-            let ratio = (st.progress_bytes as f64 / st.total_bytes.max(1) as f64).min(1.);
-            row.bar.update(ratio);
-            if st.finished && !paused {
-                row.bar.widget.add_css_class("seed");
-            } else {
-                row.bar.widget.remove_css_class("seed");
-            }
-            if ratio > 0. && ratio < 0.001 {
-                row.percent.set_label("<0.1%");
-            } else {
-                row.percent.set_label(&format!("{:.1}%", ratio * 100.));
-            }
-            row.status.set_tooltip_text(st.error.as_deref());
-            row.status.set_label(
-                &queued
-                    .map(|i| format!("Queued #{}", i + 1))
-                    .unwrap_or_else(|| state.into()),
-            );
-            row.sub.set_label(&st.error.clone().unwrap_or_else(|| {
-                if st.progress_bytes == 0 && received > 0 && !st.finished {
-                    return format!(
-                        "{} received  ·  Waiting for first verified piece",
-                        size(received)
-                    );
-                }
-                if self.win.width() < 520 || (760..930).contains(&self.win.width()) {
-                    return format!("{} of {}", size(st.progress_bytes), size(st.total_bytes));
-                }
-                format!(
-                    "{} of {}    ·    {p} {}    {}",
-                    size(st.progress_bytes),
-                    size(st.total_bytes),
-                    if p == 1 { "peer" } else { "peers" },
-                    tag
-                )
-            }));
-            row.sub.set_tooltip_text(Some(&row.sub.text()));
-            row.speed.set_label(&if paused {
-                "—".into()
-            } else if st.finished {
-                format!("↑ {}/s", size(u))
-            } else {
-                format!("↓ {}/s", size(d))
-            });
-            row.time.set_label(&if paused {
-                "".into()
-            } else if st.finished {
-                format!(
-                    "Ratio  {:.2}",
-                    st.uploaded_bytes as f64 / st.total_bytes.max(1) as f64
-                )
-            } else if d > 0 {
-                format!(
-                    "{} left",
-                    eta(st.total_bytes.saturating_sub(st.progress_bytes), d)
-                )
-            } else {
-                "—".into()
-            });
-            row.toggle.set_icon_name(if queued.is_some() {
-                "media-playback-stop-symbolic"
-            } else if paused {
-                "media-playback-start-symbolic"
-            } else {
-                "media-playback-pause-symbolic"
-            });
-            row.toggle.set_tooltip_text(Some(if queued.is_some() {
-                "Remove from queue and stay paused"
-            } else if paused {
-                "Resume"
-            } else {
-                "Pause"
-            }));
-            row.badge.update(state);
-            if paused {
-                row.bar.widget.add_css_class("idle")
-            } else {
-                row.bar.widget.remove_css_class("idle")
-            }
-        }
-        if !selected_visible {
-            self.selected.set(None)
-        }
-        self.list.set_visible(visible > 0);
-        self.empty
-            .set_visible(visible == 0 && self.pending.borrow().is_empty());
-        self.metrics[2].set_label(&format!("{active} active"));
-        self.metrics[3].set_label(&size(done));
-        let downloading = all
-            .iter()
-            .filter(|(_, s)| {
-                !s.finished
-                    && s.live
-                        .as_ref()
-                        .is_some_and(|l| l.download_speed.as_bytes() > 0)
-            })
-            .count();
-        self.notes[0].set_label(&format!("{downloading} downloading"));
-        self.notes[1].set_label(&format!("{seed} seeding"));
-        let pending = self.pending.borrow().len();
-        self.notes[2].set_label(&if pending == 0 {
-            format!("{} queued  ·  {} total", cfg.queue.len(), all.len())
-        } else {
-            format!("{} queued  ·  {pending} pending", cfg.queue.len())
-        });
-        self.notes[3].set_label(&format!("of {} selected", size(total)));
-        self.gauges[0].update(active as f64 / all.len().max(1) as f64);
-        self.gauges[1].update(done as f64 / total.max(1) as f64);
-        let peer_label = if peers == 1 { "peer" } else { "peers" };
-        let count = all.len() + pending;
-        let visible = visible + pending;
-        let port = self.session.listen_addr().map_or(0, |a| a.port());
-        let dht = responsive_nodes(&self.session)
-            .map_or_else(|| "off".into(), |(good, total)| format!("{good}/{total}"));
-        let summary = if self.win.width() < 530 {
-            format!(
-                "●  {peers} {peer_label}   ·   Port {port}   ·   DHT {dht}   ·   {visible}/{count}"
-            )
-        } else {
-            format!(
-                "●    {peers} connected {peer_label}       ·       Port {port}       ·       DHT {dht}       ·       {visible} of {count} {}",
-                if count == 1 { "transfer" } else { "transfers" }
-            )
-        };
-        self.footer.set_label(&summary);
-        if tick
-            && !self.busy.get()
-            && (cfg.slots == 0
-                || active
-                    + all
-                        .iter()
-                        .filter(|(_, st)| matches!(st.state, State::Initializing { paused: false }))
-                        .count()
-                    < cfg.slots)
-            && let Some(key) = cfg.queue.first().cloned()
-        {
-            let next = all
-                .iter()
-                .find(|(h, _)| h.info_hash().as_string() == key)
-                .map(|(h, _)| h.clone());
-            drop(cfg);
-            if let Some(h) = next
-                && h.is_paused()
-            {
-                self.busy.set(true);
-                let s = self.session.clone();
-                let a = self.clone();
-                let task = tokio::spawn(async move { s.unpause(&h).await });
-                glib::spawn_future_local(async move {
-                    let result = task.await;
-                    a.busy.set(false);
-                    a.change(|c| c.queue.retain(|k| k != &key));
-                    if let Err(e) = result.map_err(anyhow::Error::from).and_then(|r| r) {
-                        error(&a.win, e)
-                    }
-                });
-            } else {
-                self.change(|c| c.queue.retain(|k| k != &key));
-                self.notify("Removed from queue");
-            }
-        }
     }
 }
 fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
@@ -810,6 +399,7 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
     footer.set_wrap(true);
     let a = Rc::new(App {
         win: win.clone(),
+        nodes: Cell::new(responsive_nodes(&s)),
         session: s,
         lan_enabled: cfg.lan,
         lookups,
@@ -832,10 +422,9 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
         footer,
         monitor: Default::default(),
         busy: Cell::new(false),
-        finished: Default::default(),
     });
     let first = gtk::ToggleButton::with_label("All");
-    let mut tab_buttons = vec![];
+    let mut tab_buttons = Vec::with_capacity(choices.len());
     for (i, text) in choices.iter().enumerate() {
         let b = if i == 0 {
             first.clone()
@@ -856,10 +445,14 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
             }
         });
         tabs.append(&b);
-        tab_buttons.push(b);
+        tab_buttons.push(b.downgrade());
     }
     first.set_active(true);
-    picker.connect_selected_notify(move |p| tab_buttons[p.selected() as usize].set_active(true));
+    picker.connect_selected_notify(move |p| {
+        if let Some(b) = tab_buttons[p.selected() as usize].upgrade() {
+            b.set_active(true);
+        }
+    });
     search.append(&query);
     filters.append(&sort);
     let app = a.clone();
@@ -928,6 +521,7 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
     }
     let app = a.clone();
     let resize = gtk::DrawingArea::new();
+    let last_width = Cell::new(0);
     resize.set_can_target(false);
     shell.add_overlay(&resize);
     resize.connect_resize(move |_, width, height| {
@@ -998,11 +592,17 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
                 }
             }
         }
-        for row in app.rows.borrow().values() {
-            row.adapt(width)
+        let old = last_width.replace(width);
+        if old != width {
+            for row in app.rows.borrow().values() {
+                row.adapt(width)
+            }
         }
-        let app = app.clone();
-        glib::idle_add_local_once(move || app.refresh(false));
+        // Only the footer and row subtitles depend on width during refresh.
+        if (old < 530) != (width < 530) || transfers::brief(old) != transfers::brief(width) {
+            let app = app.clone();
+            glib::idle_add_local_once(move || app.refresh(false));
+        }
     });
     let keys = gtk::EventControllerKey::new();
     let app = a.clone();
@@ -1064,8 +664,11 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
     };
     let _ = sample();
     glib::timeout_add_local(RATE_INTERVAL, sample);
-    let app = a.clone();
+    let weak = Rc::downgrade(&a);
     glib::timeout_add_seconds_local(1, move || {
+        let Some(app) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
         if app.cfg.borrow().scheduled {
             app.apply_limits()
         }
@@ -1077,38 +680,36 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
     a
 }
 fn main() -> Result<()> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    match args.first().map(String::as_str) {
+        Some("--version") => {
+            println!("Flow {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("--help") => {
+            println!(
+                "flow [FILE.torrent | MAGNET | URL]…\nflow create SOURCE OUTPUT.torrent [TRACKER…]"
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()?;
-    let _enter = rt.enter();
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if let Some(cmd) = args.first() {
-        match cmd.as_str() {
-            "--version" => {
-                println!("Flow {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            "--help" => {
-                println!(
-                    "flow [FILE.torrent | MAGNET | URL]…\nflow create SOURCE OUTPUT.torrent [TRACKER…]"
-                );
-                return Ok(());
-            }
-            "create" => {
-                anyhow::ensure!(
-                    args.len() >= 3,
-                    "flow create SOURCE OUTPUT.torrent [TRACKER…]"
-                );
-                return rt.block_on(create(
-                    args[1].clone().into(),
-                    args[2].clone().into(),
-                    args[3..].to_vec(),
-                ));
-            }
-            _ => {}
-        }
+    if args.first().is_some_and(|cmd| cmd == "create") {
+        anyhow::ensure!(
+            args.len() >= 3,
+            "flow create SOURCE OUTPUT.torrent [TRACKER…]"
+        );
+        return rt.block_on(create(
+            args[1].clone().into(),
+            args[2].clone().into(),
+            args[3..].to_vec(),
+        ));
     }
+    let _enter = rt.enter();
     let _ = librqbit::try_increase_nofile_limit();
     glib::set_application_name("Flow");
     let app = gtk::Application::builder()
@@ -1155,19 +756,17 @@ fn main() -> Result<()> {
             a.win.present();
             for arg in cmd.arguments().iter().skip(1) {
                 let t = arg.to_string_lossy();
-                let src = if t.starts_with("magnet:")
-                    || t.starts_with("http://")
-                    || t.starts_with("https://")
-                    || (t.len() == 40 && t.bytes().all(|b| b.is_ascii_hexdigit()))
-                {
-                    t.into_owned()
-                } else {
-                    cmd.create_file_for_arg(arg)
-                        .path()
-                        .unwrap_or_default()
-                        .display()
-                        .to_string()
-                };
+                let src =
+                    if is_magnet(t.trim()) || t.starts_with("http://") || t.starts_with("https://")
+                    {
+                        t.into_owned()
+                    } else {
+                        cmd.create_file_for_arg(arg)
+                            .path()
+                            .unwrap_or_default()
+                            .display()
+                            .to_string()
+                    };
                 if is_magnet(src.trim()) {
                     if let Err(e) = a.lookup(src.trim().to_owned(), true) {
                         error(&a.win, e);

@@ -1,5 +1,7 @@
 use super::*;
 use gtk::{CheckButton, Entry};
+use std::cell::OnceCell;
+
 fn dialog(a: &App, title: &str, width: i32) -> (Window, Panel) {
     let w = Window::builder()
         .transient_for(&a.win)
@@ -21,11 +23,19 @@ fn dialog(a: &App, title: &str, width: i32) -> (Window, Panel) {
     sensor.set_can_target(false);
     shell.add_overlay(&sensor);
     let content = p.clone();
+    let layout = Cell::new(None);
     sensor.connect_resize(move |_, width, _| {
-        pad(&content, if width < 480 { 12 } else { 20 });
-        fn adapt(p: &Panel, width: i32) {
+        let compact = width < 490;
+        let inset = if width < 480 { 12 } else { 20 };
+        let slim = width < 440;
+        let next = Some((compact, inset, slim));
+        if layout.replace(next) == next {
+            return;
+        }
+        pad(&content, inset);
+        fn adapt(p: &Panel, compact: bool, slim: bool) {
             if p.has_css_class("page") {
-                p.set_spacing(if width < 490 { 7 } else { 12 })
+                p.set_spacing(if compact { 7 } else { 12 })
             }
             let mut next = p.first_child();
             while let Some(child) = next {
@@ -33,14 +43,14 @@ fn dialog(a: &App, title: &str, width: i32) -> (Window, Panel) {
                 if let Some(line) = child.downcast_ref::<Panel>()
                     && line.has_css_class("adaptive")
                 {
-                    line.set_spacing(if width < 490 { 5 } else { 8 });
-                    line.set_orientation(if width < 490 { Vertical } else { Horizontal });
+                    line.set_spacing(if compact { 5 } else { 8 });
+                    line.set_orientation(if compact { Vertical } else { Horizontal });
                 }
                 if let Some(l) = child.downcast_ref::<Label>() {
                     l.set_wrap(true);
                 }
                 if child.has_css_class("segments") {
-                    if width < 440 {
+                    if slim {
                         child.add_css_class("slim")
                     } else {
                         child.remove_css_class("slim")
@@ -55,13 +65,13 @@ fn dialog(a: &App, title: &str, width: i32) -> (Window, Panel) {
                     while let Some(c) = next {
                         next = c.next_sibling();
                         if let Some(page) = c.downcast_ref::<Panel>() {
-                            adapt(page, width)
+                            adapt(page, compact, slim)
                         }
                     }
                 }
             }
         }
-        adapt(&content, width);
+        adapt(&content, compact, slim);
     });
     w.set_child(Some(&shell));
     let head = gtk::HeaderBar::new();
@@ -110,13 +120,13 @@ fn check(p: &Panel, s: &str, on: bool) -> CheckButton {
     b
 }
 fn browse(w: &Window, p: &Panel, e: &Entry, folder: bool) {
-    let w = w.clone();
+    let w = w.downgrade();
     let e = e.clone();
     p.append(&button(
         if folder { "Folder…" } else { "File…" },
         move || {
+            let Some(w) = w.upgrade() else { return };
             let e = e.clone();
-            let w = w.clone();
             glib::spawn_future_local(async move {
                 let d = gtk::FileDialog::new();
                 let result = if folder {
@@ -136,65 +146,167 @@ fn browse(w: &Window, p: &Panel, e: &Entry, folder: bool) {
 fn action(w: &Window, p: &Panel, text: &str, f: impl Fn(&Window, &Button) + 'static) -> Button {
     let b = Button::with_label(text);
     b.add_css_class("accent");
-    let w = w.clone();
-    b.connect_clicked(move |b| f(&w, b));
+    let w = w.downgrade();
+    b.connect_clicked(move |b| {
+        if let Some(w) = w.upgrade() {
+            f(&w, b)
+        }
+    });
     p.append(&b);
     b
 }
-fn files(p: &Panel, items: Vec<(String, u64, bool)>) -> Rc<Vec<CheckButton>> {
-    let list = panel(true, 3);
-    let checks = Rc::new(
-        items
-            .into_iter()
-            .map(|(name, len, on)| {
-                let line = panel(false, 10);
-                let b = check(&line, "", on);
-                let l = label(&name, "");
-                clip(&l);
-                l.set_tooltip_text(Some(&name));
-                line.append(&l);
-                line.append(&label(&size(len), "dim"));
-                list.append(&line);
-                b
-            })
-            .collect::<Vec<_>>(),
-    );
-    let top = panel(false, 6);
-    let t = label(
-        &format!(
-            "{} {}",
-            checks.len(),
-            if checks.len() == 1 { "file" } else { "files" }
-        ),
-        "dim",
-    );
-    flex(&t);
-    top.append(&t);
-    for (text, state) in [("All", true), ("None", false)] {
-        let checks = checks.clone();
-        top.append(&button(text, move || {
-            for b in checks.iter() {
-                b.set_active(state)
+
+#[derive(Clone)]
+struct FileList {
+    selection: gtk::MultiSelection,
+    lengths: Rc<Vec<u64>>,
+}
+
+impl FileList {
+    fn new(p: &Panel, items: impl Iterator<Item = (String, u64)>, only: Option<&[usize]>) -> Self {
+        let names = gtk::StringList::default();
+        let lengths = Rc::new(
+            items
+                .map(|(name, len)| {
+                    names.append(&name);
+                    len
+                })
+                .collect::<Vec<_>>(),
+        );
+        let count = names.n_items();
+        let selection = gtk::MultiSelection::new(Some(names));
+        if let Some(indices) = only {
+            let selected = gtk::Bitset::new_empty();
+            for &i in indices {
+                if i < lengths.len() {
+                    selected.add(i as u32);
+                }
             }
-        }))
+            selection.set_selection(&selected, &gtk::Bitset::new_range(0, count));
+        } else {
+            selection.select_all();
+        }
+
+        let top = panel(false, 6);
+        let unit = if count == 1 { "file" } else { "files" };
+        let title = label(&format!("{count} {unit}"), "dim");
+        flex(&title);
+        top.append(&title);
+        for (text, state) in [("All", true), ("None", false)] {
+            let selection = selection.clone();
+            top.append(&button(text, move || {
+                if state {
+                    selection.select_all();
+                } else {
+                    selection.unselect_all();
+                }
+            }));
+        }
+        p.append(&top);
+
+        let files = Self { selection, lengths };
+        let sc = scroll(&files.view());
+        sc.add_css_class("filebox");
+        sc.set_min_content_height(145);
+        p.append(&sc);
+        files
     }
-    p.append(&top);
-    let sc = scroll(&list);
-    sc.add_css_class("filebox");
-    sc.set_min_content_height(145);
-    p.append(&sc);
-    checks
+
+    // ListView recycles rows. Keep selection in the model, including off-screen files.
+    fn view(&self) -> gtk::ListView {
+        let factory = gtk::SignalListItemFactory::new();
+        let model = self.selection.clone();
+        let sizes = self.lengths.clone();
+        factory.connect_setup(move |_, obj| {
+            let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
+            item.set_selectable(false);
+            item.set_activatable(false);
+            let line = panel(false, 10);
+            let name = label("", "");
+            clip(&name);
+            let bytes = label("", "dim");
+            line.append(&name);
+            line.append(&bytes);
+            let check = CheckButton::new();
+            check.set_child(Some(&line));
+            item.set_child(Some(&check));
+            let sizes = sizes.clone();
+            item.connect_item_notify(move |item| {
+                if let Some(file) = item.item().and_downcast::<gtk::StringObject>() {
+                    let path = file.string();
+                    name.set_label(&path);
+                    name.set_tooltip_text(Some(&path));
+                    bytes.set_label(&size(sizes[item.position() as usize]));
+                }
+            });
+            item.bind_property("selected", &check, "active")
+                .sync_create()
+                .build();
+            let model = model.clone();
+            let weak = item.downgrade();
+            check.connect_toggled(move |check| {
+                let Some(item) = weak.upgrade() else { return };
+                if item.is_selected() == check.is_active() {
+                    return;
+                }
+                if check.is_active() {
+                    model.select_item(item.position(), false);
+                } else {
+                    model.unselect_item(item.position());
+                }
+            });
+        });
+        gtk::ListView::new(Some(self.selection.clone()), Some(factory))
+    }
+
+    fn selected(&self) -> Vec<usize> {
+        let selected = self.selection.selection();
+        (0..self.lengths.len())
+            .filter(|&i| selected.contains(i as u32))
+            .collect()
+    }
+
+    fn bind_total(&self, button: &Button) {
+        let sizes = self.lengths.clone();
+        let total = Cell::new(0);
+        let button = button.downgrade();
+        let update = move |model: &gtk::MultiSelection, start: u32, count: u32| {
+            let Some(button) = button.upgrade() else {
+                return;
+            };
+            let bytes = if count == 1 {
+                let len = sizes[start as usize];
+                if model.is_selected(start) {
+                    total.get() + len
+                } else {
+                    total.get() - len
+                }
+            } else {
+                let selected = model.selection();
+                sizes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, len)| selected.contains(i as u32).then_some(*len))
+                    .sum()
+            };
+            total.set(bytes);
+            button.set_label(&format!("Add transfer   ·   {}", size(bytes)));
+            button.set_sensitive(bytes > 0);
+        };
+        update(&self.selection, 0, 0);
+        self.selection.connect_selection_changed(update);
+    }
 }
-fn selected(checks: &[CheckButton]) -> Vec<usize> {
-    checks
-        .iter()
-        .enumerate()
-        .filter_map(|(i, b)| b.is_active().then_some(i))
-        .collect()
+
+enum Operation {
+    Review,
+    Commit,
 }
+
 fn submit<T: Send + 'static>(
     w: &Window,
     b: &Button,
+    operation: Operation,
     task: impl Future<Output = Result<T>> + Send + 'static,
     done: impl FnOnce(T) + 'static,
 ) {
@@ -210,17 +322,27 @@ fn submit<T: Send + 'static>(
     line.append(&label("Working…", ""));
     b.set_child(Some(&line));
     let task = tokio::spawn(task);
-    let cancel = task.abort_handle();
-    if text.as_deref() == Some("Review files") {
-        w.connect_close_request(move |_| {
-            cancel.abort();
-            glib::Propagation::Proceed
-        });
-    } else {
-        w.set_deletable(false);
-    }
+    // Keep file selection and destination stable while the submitted values are in use.
+    let content = w.child().unwrap();
+    content.set_sensitive(false);
+    let cancel = match operation {
+        Operation::Review => {
+            let handle = task.abort_handle();
+            Some(w.connect_close_request(move |_| {
+                handle.abort();
+                glib::Propagation::Proceed
+            }))
+        }
+        Operation::Commit => {
+            w.set_deletable(false);
+            None
+        }
+    };
     glib::spawn_future_local(async move {
         let res = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+        if let Some(handler) = cancel {
+            w.disconnect(handler);
+        }
         w.set_deletable(true);
         if !w.is_visible() {
             return;
@@ -231,6 +353,7 @@ fn submit<T: Send + 'static>(
                 done(v)
             }
             Err(e) => {
+                content.set_sensitive(true);
                 b.set_sensitive(true);
                 b.set_label(text.as_deref().unwrap_or("Retry"));
                 error(&w, format!("{e:#}"))
@@ -305,17 +428,8 @@ impl App {
         browse(&w, &row, &e, false);
         let tracker = input(&p, "Additional tracker (optional)", "");
         tracker.set_placeholder_text(Some("https://… or udp://…"));
-        tracker.set_visible(false);
         let heading = tracker.prev_sibling().unwrap();
-        heading.set_visible(false);
-        let show = |e: &Entry, t: &Entry, l: &gtk::Widget| {
-            let magnet = is_magnet(e.text().trim());
-            t.set_visible(magnet);
-            l.set_visible(magnet);
-        };
-        show(&e, &tracker, &heading);
         let extra = tracker.clone();
-        e.connect_changed(move |e| show(e, &extra, &heading));
         let a = self.clone();
         let preview = check(&p, "Choose files and destination before starting", review);
         let review_first = preview.clone();
@@ -349,9 +463,13 @@ impl App {
                 }
                 return;
             }
-            submit(w, b, inspect(a.session.clone(), src), move |r| {
-                a.review(Arc::new(r))
-            });
+            submit(
+                w,
+                b,
+                Operation::Review,
+                inspect(a.session.clone(), src),
+                move |r| a.review(Arc::new(r)),
+            );
         });
         let update = {
             let b = b.downgrade();
@@ -361,6 +479,8 @@ impl App {
                     return;
                 };
                 let magnet = is_magnet(entry.text().trim());
+                extra.set_visible(magnet);
+                heading.set_visible(magnet);
                 preview.set_visible(magnet);
                 b.set_label(if magnet && !preview.is_active() {
                     "Add transfer"
@@ -378,12 +498,12 @@ impl App {
             }
         });
         e.connect_changed(update);
-        e.connect_activate({
-            let b = b.clone();
-            move |_| {
-                if b.is_sensitive() {
-                    b.emit_clicked()
-                }
+        let submit_button = b.downgrade();
+        e.connect_activate(move |_| {
+            if let Some(b) = submit_button.upgrade()
+                && b.is_sensitive()
+            {
+                b.emit_clicked()
             }
         });
         w.present();
@@ -404,12 +524,12 @@ impl App {
         p.append(&line);
         let dest = input(&line, "", &path.display().to_string());
         browse(&w, &line, &dest, true);
-        let checks = files(
+        let files = FileList::new(
             &p,
             r.info
                 .iter_file_details()
-                .map(|f| (f.filename.to_pathbuf().display().to_string(), f.len, true))
-                .collect(),
+                .map(|f| (f.filename.to_pathbuf().display().to_string(), f.len)),
+            r.only_files.as_deref(),
         );
         let tag = input(&p, "", "");
         tag.set_placeholder_text(Some("Category or tags (optional)"));
@@ -420,72 +540,55 @@ impl App {
             false,
         );
         let a = self.clone();
-        let lengths = r.info.iter_file_lengths().collect::<Vec<_>>();
-        let bytes = lengths.iter().sum();
-        let selection = checks.clone();
-        let add_button = action(
-            &w,
-            &p,
-            &format!("Add transfer   ·   {}", size(bytes)),
-            move |w, b| {
-                let cfg = a.cfg.borrow();
-                let queue = !paused.is_active()
-                    && cfg.slots > 0
-                    && (!cfg.queue.is_empty()
-                        || jobs(&a.session)
-                            .iter()
-                            .filter(|h| !h.is_paused() && !h.stats().finished)
-                            .count()
-                            >= cfg.slots);
-                let a = a.clone();
-                let tag = tag.text().trim().to_string();
-                submit(
-                    w,
-                    b,
-                    add(
-                        a.session.clone(),
-                        r.clone(),
-                        PathBuf::from(dest.text().as_str()),
-                        selected(&checks),
-                        paused.is_active() || queue,
-                        reuse.is_active(),
-                    ),
-                    move |h| {
-                        let key = h.info_hash().as_string();
-                        a.change(|c| {
-                            if queue {
-                                c.queue.push(key.clone())
-                            }
-                            if !tag.is_empty() {
-                                c.tags.insert(key, tag);
-                            }
-                        });
-                        a.refresh(false);
-                    },
-                );
-            },
-        );
-        let total = Rc::new(Cell::new(bytes));
-        for (check, len) in selection.iter().zip(lengths) {
-            let total = total.clone();
-            let button = add_button.downgrade();
-            check.connect_toggled(move |c| {
-                if let Some(b) = button.upgrade() {
-                    let n = if c.is_active() {
-                        total.get() + len
-                    } else {
-                        total.get().saturating_sub(len)
-                    };
-                    total.set(n);
-                    b.set_label(&format!("Add transfer   ·   {}", size(n)));
-                    b.set_sensitive(n > 0);
-                }
-            });
-        }
+        let selection = files.clone();
+        let add_button = action(&w, &p, "Add transfer", move |w, b| {
+            let cfg = a.cfg.borrow();
+            let queue = !paused.is_active()
+                && cfg.slots > 0
+                && (!cfg.queue.is_empty()
+                    || a.session.with_torrents(|jobs| {
+                        jobs.filter(|(_, h)| !h.is_paused() && !summary_stats(h).finished)
+                            .nth(cfg.slots - 1)
+                            .is_some()
+                    }));
+            let a = a.clone();
+            let tag = tag.text().trim().to_string();
+            submit(
+                w,
+                b,
+                Operation::Commit,
+                add(
+                    a.session.clone(),
+                    r.clone(),
+                    PathBuf::from(dest.text().as_str()),
+                    selection.selected(),
+                    paused.is_active() || queue,
+                    reuse.is_active(),
+                ),
+                move |h| {
+                    let key = h.info_hash().as_string();
+                    a.change(|c| {
+                        if queue {
+                            c.queue.push(key.clone())
+                        }
+                        if !tag.is_empty() {
+                            c.tags.insert(key, tag);
+                        }
+                    });
+                    a.refresh(false);
+                },
+            );
+        });
+        files.bind_total(&add_button);
         w.present();
     }
     pub fn remove(self: &Ui, h: Job) {
-        let d=gtk::AlertDialog::builder().message(format!("Remove {}?",h.name().unwrap_or_default())).detail("Removing keeps your files. Deleting permanently removes all files listed by the torrent, including any existing files you reused.").cancel_button(0).default_button(0).build();
+        let d = gtk::AlertDialog::builder()
+            .message(format!("Remove {}?", h.name().unwrap_or_default()))
+            .detail("Removing keeps your files. Deleting permanently removes all files listed by the torrent, including any existing files you reused.")
+            .cancel_button(0)
+            .default_button(0)
+            .build();
         d.set_buttons(&["Cancel", "Remove", "Delete files"]);
         let a = self.clone();
         glib::spawn_future_local(async move {
@@ -542,30 +645,27 @@ impl App {
                 .unwrap_or(""),
         );
         let content = page("Files");
-        let only = h.only_files();
-        let st = h.stats();
-        let Some(meta) = h.metadata.load_full() else {
-            return;
-        };
-        let checks = files(
-            &content,
-            meta.file_infos
-                .iter()
-                .enumerate()
-                .map(|(i, f)| {
-                    let bytes = st.file_progress.get(i).copied().unwrap_or_default();
-                    (
-                        format!(
-                            "{:3.0}%    {}",
-                            100. * bytes as f64 / f.len.max(1) as f64,
-                            f.relative_filename.display()
-                        ),
-                        f.len,
-                        only.as_ref().is_none_or(|v| v.contains(&i)),
-                    )
-                })
-                .collect(),
-        );
+        let files = Rc::new(OnceCell::new());
+        let file_list = files.clone();
+        let job = h.clone();
+        content.connect_map(move |content| {
+            if file_list.get().is_some() {
+                return;
+            }
+            let Some(meta) = job.metadata.load_full() else {
+                return;
+            };
+            let st = job.stats();
+            let items = meta.file_infos.iter().enumerate().map(|(i, f)| {
+                let bytes = st.file_progress.get(i).copied().unwrap_or_default();
+                let percent = 100. * bytes as f64 / f.len.max(1) as f64;
+                (
+                    format!("{percent:3.0}%    {}", f.relative_filename.display()),
+                    f.len,
+                )
+            });
+            file_list.get_or_init(|| FileList::new(content, items, job.only_files().as_deref()));
+        });
         let peers = page("Peers");
         let pl = label("", "");
         pl.set_selectable(true);
@@ -590,46 +690,62 @@ impl App {
         }
         trackers.append(&scroll(&tr));
         let job = h.clone();
-        let weak = w.downgrade();
-        let refresh = move || {
-            let st = job.stats();
-            let activity = st.live.as_ref().map(|live| {
-                let peers = &live.snapshot.peer_stats;
-                format!("{} received this session  ·  {} connected  ·  {} connecting  ·  {} seeders",
-                    size(live.snapshot.fetched_bytes), peers.live, peers.connecting, peers.live_seeders)
-            }).unwrap_or_default();
-            status.set_label(&format!(
-                "{} of {}    ·    {} uploaded    ·    {}\n{}",
-                size(st.progress_bytes),
-                size(st.total_bytes),
-                size(st.uploaded_bytes),
-                st.state,
-                st.error.unwrap_or(activity)
-            ));
-            let mut lines = vec![];
-            if let Some(live) = job.live() {
-                for (addr, p) in live.per_peer_stats_snapshot(Default::default()).peers {
-                    lines.push(format!(
-                        "{addr}    {}    ↓ {}    ↑ {}",
-                        p.client_name.unwrap_or_default(),
-                        size(p.counters.fetched_bytes),
-                        size(p.counters.uploaded_bytes)
-                    ))
+        let refresh = move |stack: &gtk::Stack| match stack.visible_child_name().as_deref() {
+            Some("Overview") => {
+                let st = summary_stats(&job);
+                let activity = st.error.unwrap_or_else(|| st.live.map(|live| {
+                        let peers = &live.snapshot.peer_stats;
+                        format!(
+                            "{} received this session  ·  {} connected  ·  {} connecting  ·  {} seeders",
+                            size(live.snapshot.fetched_bytes), peers.live, peers.connecting, peers.live_seeders
+                        )
+                    }).unwrap_or_default());
+                let summary = format!(
+                    "{} of {}    ·    {} uploaded    ·    {}\n{}",
+                    size(st.progress_bytes),
+                    size(st.total_bytes),
+                    size(st.uploaded_bytes),
+                    st.state,
+                    activity
+                );
+                if status.label() != summary {
+                    status.set_label(&summary);
                 }
             }
-            lines.sort();
-            pl.set_label(&if lines.is_empty() {
-                "No connected peers".into()
-            } else {
-                lines.join("\n")
-            });
-        };
-        refresh();
-        glib::timeout_add_seconds_local(1, move || {
-            if weak.upgrade().is_none_or(|w| !w.is_visible()) {
-                return glib::ControlFlow::Break;
+            Some("Peers") => {
+                let mut lines = vec![];
+                if let Some(live) = job.live() {
+                    for (addr, p) in live.per_peer_stats_snapshot(Default::default()).peers {
+                        lines.push(format!(
+                            "{addr}    {}    ↓ {}    ↑ {}",
+                            p.client_name.unwrap_or_default(),
+                            size(p.counters.fetched_bytes),
+                            size(p.counters.uploaded_bytes)
+                        ))
+                    }
+                }
+                lines.sort_unstable();
+                let text = if lines.is_empty() {
+                    "No connected peers".into()
+                } else {
+                    lines.join("\n")
+                };
+                if pl.label() != text {
+                    pl.set_label(&text);
+                }
             }
-            refresh();
+            _ => {}
+        };
+        refresh(&stack);
+        stack.connect_visible_child_name_notify(refresh.clone());
+        let weak = stack.downgrade();
+        glib::timeout_add_seconds_local(1, move || {
+            let Some(stack) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if stack.is_mapped() {
+                refresh(&stack);
+            }
             glib::ControlFlow::Continue
         });
         let row = panel(false, 6);
@@ -670,8 +786,10 @@ impl App {
         }
         let a = self.clone();
         let save = action(&w, &row, "Apply", move |w, b| {
-            let ids = selected(&checks);
-            if ids.is_empty() {
+            let selection = files
+                .get()
+                .map(|list| (list.selected(), list.lengths.len()));
+            if selection.as_ref().is_some_and(|(ids, _)| ids.is_empty()) {
                 error(w, "Select at least one file");
                 return;
             }
@@ -683,8 +801,13 @@ impl App {
             submit(
                 w,
                 b,
+                Operation::Commit,
                 async move {
-                    if job.only_files().as_ref() != Some(&ids) {
+                    if let Some((ids, count)) = selection
+                        && job
+                            .only_files()
+                            .map_or(ids.len() != count, |current| current != ids)
+                    {
                         s.update_only_files(&job, &ids.into_iter().collect())
                             .await?
                     }
@@ -883,6 +1006,7 @@ impl App {
             submit(
                 w,
                 b,
+                Operation::Commit,
                 create(
                     source.text().as_str().into(),
                     path.clone().into(),

@@ -12,11 +12,11 @@ button, entry, searchentry, dropdown button {border:none; box-shadow:none; backg
 button {font-weight:550;}
 button:hover {background:#383b62;}
 button:disabled {opacity:.55;}
-button.accent {background:#b9a6ff;color:#191535;font-weight:700;padding:6px 19px;}
+button.accent {background:#b9a6ff;color:#191535;font-weight:700;padding:6px 19px;border-radius:18px;}
 button.accent:hover {background:#d5caff;}
 button.tab {background:transparent;color:#aeb3d1;border-radius:20px;}
 button.tab:hover {background:#282b48;}
-button.tab:checked {background:#f3f2ff;color:#14152a;}
+button.tab:checked {background:#39335f;color:#dacfff;}
 button.flat {background:transparent;padding:5px 8px;}
 button.flat:hover {background:#393855;}
 .row {padding:13px 15px;border-bottom:1px solid #2b2d49;}
@@ -39,8 +39,6 @@ selection {background:#574785;color:#fff;}
 
 .badge.seed {background:#49323f;color:#ff998b;}
 progressbar.seed progress {background:#ff998b;}
-button.tab:checked {background:#39335f;color:#dacfff;}
-button.accent {border-radius:18px;}
 progressbar progress, progressbar trough { min-width: 0; margin:0; padding:0; }
 .compact .card {padding:10px 12px;border-radius:12px;}
 .compact .metric {font-size:21px;}
@@ -69,6 +67,7 @@ popover contents {background:#20223d;border:1px solid #414364;padding:6px;border
 .segments button:checked {background:#403961;color:#eee8ff;}
 .segments button:hover {color:white;}
 .page {padding:12px 4px;}
+.filebox listview, .filebox listview > row {background:transparent;color:inherit;}
 .filebox {background:#191b32;border-radius:12px;padding:10px;}
 progressbar.summary progress {background:#b9a6ff;}
 progressbar.summary trough, progressbar.summary progress {min-height:5px;}
@@ -91,7 +90,6 @@ check:checked {border-color:#b9a6ff;background:#b9a6ff;}
 .settings switch slider {background:#e5e7ff;min-width:18px;min-height:18px;margin:3px;border-radius:18px;box-shadow:none;border:none;}
 .settings switch:checked slider {background:#24213f;}
 .settings switch image {color:transparent;}
-.settings .editor:disabled {opacity:.55;}
 .settings button.accent {border-radius:10px;}
 .segments.slim button {padding:4px 2px;font-size:12px;min-width:0;}
 .settings entry image {color:#b9a6ff;opacity:1;}

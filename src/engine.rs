@@ -2,8 +2,9 @@ use anyhow::{Context, Result, bail, ensure};
 use librqbit::{limits::LimitsConfig, spawn_utils::BlockingSpawner, *};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
+    io::{BufWriter, ErrorKind, Write},
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
@@ -88,11 +89,16 @@ impl Config {
         }
     }
     pub fn save(&self) -> Result<()> {
-        fs::create_dir_all(data())?;
-        let f = tempfile::NamedTempFile::new_in(data())?;
-        serde_json::to_writer_pretty(f.as_file(), self)?;
+        let dir = data();
+        fs::create_dir_all(&dir)?;
+        let f = tempfile::NamedTempFile::new_in(&dir)?;
+        {
+            let mut writer = BufWriter::new(f.as_file());
+            serde_json::to_writer_pretty(&mut writer, self)?;
+            writer.flush()?;
+        }
         f.as_file().sync_all()?;
-        f.persist(data().join("settings.json"))?;
+        f.persist(dir.join("settings.json"))?;
         Ok(())
     }
     pub fn limits(&self) -> LimitsConfig {
@@ -180,6 +186,35 @@ pub fn responsive_nodes(session: &Session) -> Option<(usize, usize)> {
 pub fn jobs(s: &Session) -> Vec<Job> {
     s.with_torrents(|it| it.map(|(_, h)| h.clone()).collect())
 }
+
+/// Dashboard snapshot without per-file progress. librqbit's full stats copy
+/// the progress vector under a lock, even when only the totals are needed.
+pub fn summary_stats(h: &ManagedTorrent) -> TorrentStats {
+    let live = h.with_state(|state| {
+        let ManagedTorrentState::Live(live) = state else {
+            return None;
+        };
+        let progress = live.get_hns()?;
+        Some(TorrentStats {
+            state: TorrentStatsState::Live,
+            file_progress: Vec::new(),
+            error: None,
+            progress_bytes: progress.progress(),
+            uploaded_bytes: live.get_uploaded_bytes(),
+            total_bytes: progress.total(),
+            finished: progress.finished(),
+            live: Some(live.as_ref().into()),
+        })
+    });
+    live.unwrap_or_else(|| {
+        // Paused torrents expose their selected totals only via stats().
+        // Release the state read lock before asking for the full snapshot.
+        TorrentStats {
+            file_progress: Vec::new(),
+            ..h.stats()
+        }
+    })
+}
 pub fn is_magnet(s: &str) -> bool {
     s.starts_with("magnet:") || (s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
@@ -203,11 +238,15 @@ pub async fn inspect(s: Arc<Session>, source: String) -> Result<ListOnlyResponse
     let input = if magnet || source.starts_with("https://") || source.starts_with("http://") {
         AddTorrent::from_url(source)
     } else {
-        ensure!(
-            Path::new(&source).is_file(),
-            "Select a torrent file or enter a magnet link"
-        );
-        AddTorrent::from_bytes(tokio::fs::read(source).await?)
+        let bytes = tokio::task::spawn_blocking(move || -> Result<_> {
+            ensure!(
+                Path::new(&source).is_file(),
+                "Select a torrent file or enter a magnet link"
+            );
+            Ok(fs::read(source)?)
+        })
+        .await??;
+        AddTorrent::from_bytes(bytes)
     };
     let timeout_message = if magnet {
         "No peer supplied metadata within 2 minutes. Try again later, add a tracker from the publisher, or open a .torrent file."
@@ -233,12 +272,64 @@ pub async fn inspect(s: Arc<Session>, source: String) -> Result<ListOnlyResponse
     }
 }
 pub fn default_destination(mut folder: PathBuf, meta: &ListOnlyResponse) -> PathBuf {
-    if meta.info.iter_file_details().count() > 1
+    if meta.info.iter_file_details().nth(1).is_some()
         && let Some(part) = meta.output_folder.file_name()
     {
         folder.push(part);
     }
     folder
+}
+
+fn prepare_destination(
+    s: &Session,
+    r: &ListOnlyResponse,
+    folder: &Path,
+    reuse: bool,
+) -> Result<()> {
+    ensure!(s.get(r.info_hash.into()).is_none(), "Torrent already added");
+    let files = r.info.iter_file_details();
+    let mut paths = HashSet::with_capacity(files.size_hint().0);
+    for f in files {
+        let path = f.filename.to_pathbuf();
+        let mut p = folder.to_owned();
+        let mut components = path.components().peekable();
+        while let Some(c) = components.next() {
+            ensure!(
+                matches!(c, std::path::Component::Normal(_)),
+                "Invalid file path"
+            );
+            p.push(c);
+            match p.symlink_metadata() {
+                Ok(meta) => {
+                    ensure!(!meta.is_symlink(), "Refusing to write through a symlink");
+                    ensure!(
+                        reuse || components.peek().is_some(),
+                        "{} already exists. Enable rechecking to reuse existing data.",
+                        p.display()
+                    );
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("Checking {}", p.display())),
+            }
+        }
+        ensure!(paths.insert(p), "Duplicate file path");
+    }
+    for h in jobs(s) {
+        let other = h.output_folder();
+        if !other.starts_with(folder) && !folder.starts_with(other) {
+            continue;
+        }
+        if let Some(m) = h.metadata.load().as_ref() {
+            ensure!(
+                !m.file_infos
+                    .iter()
+                    .any(|f| paths.contains(&other.join(&f.relative_filename))),
+                "Another transfer uses this path"
+            )
+        }
+    }
+    fs::create_dir_all(folder)?;
+    Ok(())
 }
 
 pub async fn add(
@@ -251,41 +342,21 @@ pub async fn add(
 ) -> Result<Job> {
     ensure!(folder.is_absolute(), "Choose an absolute destination path");
     ensure!(!files.is_empty(), "Select at least one file");
-    let mut paths = std::collections::HashSet::new();
-    for f in r.info.iter_file_details() {
-        let path = f.filename.to_pathbuf();
-        ensure!(
-            path.components()
-                .all(|c| matches!(c, std::path::Component::Normal(_))),
-            "Invalid file path"
-        );
-        let mut p = folder.clone();
-        for c in path.components() {
-            p.push(c);
-            ensure!(!p.is_symlink(), "Refusing to write through a symlink");
-        }
-        ensure!(
-            reuse || !p.exists(),
-            "{} already exists. Enable rechecking to reuse existing data.",
-            p.display()
-        );
-        ensure!(paths.insert(p), "Duplicate file path");
-    }
-    for h in jobs(&s) {
-        ensure!(h.info_hash() != r.info_hash, "Torrent already added");
-        if let Some(m) = h.metadata.load_full() {
-            ensure!(
-                !m.file_infos
-                    .iter()
-                    .any(|f| paths.contains(&h.output_folder().join(&f.relative_filename))),
-                "Another transfer uses this path"
-            )
-        }
-    }
-    fs::create_dir_all(&folder)?;
+    // Thousands of files or a slow mount must not stall Tokio's network workers.
+    let (s, r, folder) = tokio::task::spawn_blocking(move || {
+        prepare_destination(&s, &r, &folder, reuse)?;
+        Ok::<_, anyhow::Error>((s, r, folder))
+    })
+    .await??;
+    // librqbit checks an explicit list with Vec::contains for each file.
+    // Its unrestricted mode selects all files without those quadratic scans.
+    let all = files
+        .iter()
+        .copied()
+        .eq(0..r.info.iter_file_details().count());
     let opts = AddTorrentOptions {
         output_folder: Some(folder.to_str().context("Invalid folder")?.into()),
-        only_files: Some(files),
+        only_files: (!all).then_some(files),
         overwrite: reuse,
         initial_peers: Some(r.seen_peers.clone()),
         paused,
@@ -320,7 +391,7 @@ pub async fn create(path: PathBuf, out: PathBuf, trackers: Vec<String>) -> Resul
     )
     .await?;
     let mut tmp = tempfile::NamedTempFile::new_in(out.parent().context("Missing output folder")?)?;
-    std::io::Write::write_all(&mut tmp, &meta.as_bytes()?)?;
+    tmp.write_all(&meta.as_bytes()?)?;
     tmp.persist_noclobber(out)?;
     Ok(())
 }
@@ -403,23 +474,112 @@ mod tests {
         let file = dest.join("one.bin");
         fs::write(&file, b"existing data")?;
         assert!(
-            add(client.clone(), r.clone(), dest, vec![0], true, false)
-                .await
-                .is_err()
+            add(
+                client.clone(),
+                r.clone(),
+                dest.clone(),
+                vec![0],
+                true,
+                false
+            )
+            .await
+            .is_err()
         );
         assert_eq!(fs::read(file)?, b"existing data");
-        let h = add(client.clone(), r, source, vec![0], true, true).await?;
+        std::os::unix::fs::symlink(source.join("two.bin"), dest.join("two.bin"))?;
+        let err = prepare_destination(&client, &r, &dest, true).unwrap_err();
+        assert!(err.to_string().contains("symlink"));
+        let h = add(client.clone(), r, source.clone(), vec![0], true, true).await?;
         h.wait_until_initialized().await?;
         assert_eq!(h.only_files(), Some(vec![0]));
         client
             .update_only_files(&h, &[1].into_iter().collect())
             .await?;
         assert_eq!(h.only_files(), Some(vec![1]));
+        assert_summary_matches(&h);
+        client.unpause(&h).await?;
+        assert!(h.live().is_some());
+        assert_summary_matches(&h);
+        let single = dir.path().join("single.torrent");
+        create(source.join("one.bin"), single.clone(), vec![]).await?;
+        let single = inspect(client.clone(), single.display().to_string()).await?;
+        let err = prepare_destination(&client, &single, &source, true).unwrap_err();
+        assert!(err.to_string().contains("Another transfer"));
+        prepare_destination(&client, &single, &dir.path().join("other"), false)?;
         let link = magnet(&h);
         assert!(link.contains(&h.info_hash().as_string()));
         assert!(link.contains("example.invalid"));
         Ok(())
     }
+
+    fn assert_summary_matches(h: &ManagedTorrent) {
+        let full = h.stats();
+        let summary = summary_stats(h);
+        assert!(!full.file_progress.is_empty());
+        assert!(summary.file_progress.is_empty());
+        assert_eq!(summary.live.is_some(), full.live.is_some());
+        assert_eq!(summary.progress_bytes, full.progress_bytes);
+        assert_eq!(summary.total_bytes, full.total_bytes);
+        assert_eq!(summary.finished, full.finished);
+        assert_eq!(summary.uploaded_bytes, full.uploaded_bytes);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn full_selection_survives_restart() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("files");
+        fs::create_dir(&source)?;
+        for name in ["one", "two", "three"] {
+            fs::write(source.join(name), vec![42; 65536])?;
+        }
+        let torrent = root.path().join("all.torrent");
+        create(source.clone(), torrent.clone(), vec![]).await?;
+        let session = || {
+            Session::new_with_opts(
+                source.clone(),
+                SessionOptions {
+                    dht: None,
+                    disable_local_service_discovery: true,
+                    disable_trackers: true,
+                    persistence: Some(SessionPersistenceConfig::Json {
+                        folder: Some(root.path().join("session")),
+                    }),
+                    fastresume: true,
+                    ..Default::default()
+                },
+            )
+        };
+        let client = session().await?;
+        let meta = inspect(client.clone(), torrent.display().to_string()).await?;
+        let hash = meta.info_hash;
+        let h = add(
+            client.clone(),
+            Arc::new(meta),
+            source.clone(),
+            vec![0, 1, 2],
+            true,
+            true,
+        )
+        .await?;
+        let check = |job: &ManagedTorrent| {
+            assert_eq!(job.only_files(), None);
+            let stats = job.stats();
+            assert!(stats.finished);
+            assert_eq!(stats.total_bytes, 3 * 65536);
+            assert_eq!(stats.file_progress, [65536; 3]);
+        };
+        h.wait_until_initialized().await?;
+        check(&h);
+        client.stop().await;
+        drop(h);
+        drop(client);
+        let client = session().await?;
+        let restored = client.get(hash.into()).context("missing torrent")?;
+        restored.wait_until_initialized().await?;
+        check(&restored);
+        Ok(())
+    }
+
     #[test]
     fn schedule_crosses_midnight() {
         let c = Config {
