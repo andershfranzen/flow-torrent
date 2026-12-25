@@ -572,12 +572,19 @@ impl App {
         let count = all.len() + pending;
         let visible = visible + pending;
         let port = self.session.listen_addr().map_or(0, |a| a.port());
-        let dht = if self.session.get_dht().is_some() {
-            "on"
+        let dht = responsive_nodes(&self.session)
+            .map_or_else(|| "off".into(), |(good, total)| format!("{good}/{total}"));
+        let summary = if self.win.width() < 530 {
+            format!(
+                "●  {peers} {peer_label}   ·   Port {port}   ·   DHT {dht}   ·   {visible}/{count}"
+            )
         } else {
-            "off"
+            format!(
+                "●    {peers} connected {peer_label}       ·       Port {port}       ·       DHT {dht}       ·       {visible} of {count} {}",
+                if count == 1 { "transfer" } else { "transfers" }
+            )
         };
-        self.footer.set_label(&if self.win.width()<530 {format!("●  {peers} {peer_label}   ·   Port {port}   ·   DHT {dht}   ·   {visible}/{count}")}else{format!("●    {peers} {peer_label}       ·       Port {port}       ·       DHT {dht}       ·       {visible} of {count} {}",if count==1{"transfer"}else{"transfers"})});
+        self.footer.set_label(&summary);
         if tick
             && !self.busy.get()
             && (cfg.slots == 0
@@ -765,6 +772,7 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
     outer.append(&overlay);
     let bottom = panel(false, 8);
     let footer = label("", "dim");
+    footer.set_tooltip_text(Some("Connected peers count active transfers only. DHT shows responsive nodes / known nodes, not peers for a particular file."));
     flex(&footer);
     bottom.append(&footer);
     outer.append(&bottom);
@@ -957,7 +965,7 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
             if let Some(row) = row.downcast_ref::<Panel>() {
                 row.set_orientation(orientation(width < 660));
                 if let Some(actions) = row.last_child().and_downcast::<Panel>() {
-                    actions.set_orientation(orientation(width < 370));
+                    actions.set_orientation(orientation(width < 435));
                 }
             }
         }

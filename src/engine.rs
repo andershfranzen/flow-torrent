@@ -134,7 +134,17 @@ impl Config {
                 fastresume: true,
                 listen: Some(listen),
                 dht: self.dht.then_some(DhtSessionConfig {
-                    bootstrap_addrs: None,
+                    bootstrap_addrs: Some(
+                        [
+                            "dht.transmissionbt.com:6881",
+                            "dht.libtorrent.org:25401",
+                            "router.bittorrent.com:6881",
+                            "router.utorrent.com:6881",
+                        ]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                    ),
                     port: None,
                     persistence: Some(dht::DhtPersistenceConfig {
                         dump_interval: Some(Duration::from_secs(30)),
@@ -151,6 +161,22 @@ impl Config {
         )
         .await
     }
+}
+/// The engine includes unverified contacts in the routing table. Its status
+/// enum is serializable but its module is private in librqbit 9.1.
+pub fn responsive_nodes(session: &Session) -> Option<(usize, usize)> {
+    session.get_dht().map(|dht| {
+        dht.with_routing_tables(|v4, v6| {
+            let now = std::time::Instant::now();
+            let mut good = 0;
+            for node in v4.iter().chain(v6.iter()) {
+                if serde_json::to_value(node.status(now)).is_ok_and(|s| s == "Good") {
+                    good += 1
+                }
+            }
+            (good, v4.len() + v6.len())
+        })
+    })
 }
 pub fn jobs(s: &Session) -> Vec<Job> {
     s.with_torrents(|it| it.map(|(_, h)| h.clone()).collect())
@@ -419,7 +445,7 @@ mod tests {
                 SessionOptions {
                     dht: None,
                     disable_local_service_discovery: true,
-                    disable_trackers: true,
+                    disable_trackers: false,
                     listen: Some(ListenerOptions {
                         listen_addr: "127.0.0.1:0".parse().unwrap(),
                         ipv4_only: true,
@@ -448,25 +474,40 @@ mod tests {
         assert!(seed_job.stats().finished);
         let dest = root.path().join("leecher");
         let client = session(dest.clone(), true).await?;
-        let response = tokio::time::timeout(
+        // A tracker is the only discovery source. No peer is supplied to the
+        // downloader, either for metadata exchange or for the file transfer.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tracker = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut link = url::Url::parse(&magnet(&seed_job))?;
+        link.query_pairs_mut()
+            .append_pair("tr", &format!("http://{}/announce", tracker.local_addr()?));
+        let peer = seed.listen_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = tracker.accept().await?;
+            let mut request = [0; 4096];
+            let len = stream.read(&mut request).await?;
+            assert!(String::from_utf8_lossy(&request[..len]).contains("info_hash="));
+            let mut body = b"d8:intervali600e5:peers6:".to_vec();
+            body.extend([127, 0, 0, 1]);
+            body.extend(peer.port().to_be_bytes());
+            body.push(b'e');
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(headers.as_bytes()).await?;
+            stream.write_all(&body).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let resolved = tokio::time::timeout(
             Duration::from_secs(8),
-            client.add_torrent(
-                AddTorrent::from_url(magnet(&seed_job)),
-                Some(AddTorrentOptions {
-                    list_only: true,
-                    initial_peers: Some(vec![seed.listen_addr().unwrap()]),
-                    ..Default::default()
-                }),
-            ),
+            inspect(client.clone(), link.to_string()),
         )
         .await??;
-        let AddTorrentResponse::ListOnly(resolved) = response else {
-            bail!("missing magnet metadata")
-        };
+        server.await??;
         assert_eq!(resolved.info_hash, seed_job.info_hash());
-        let mut info = inspect_file(client.clone()).await?;
-        info.seen_peers.push(seed.listen_addr().unwrap());
-        let info = Arc::new(info);
+        assert!(resolved.seen_peers.contains(&peer));
+        let info = Arc::new(resolved);
         let h = add(
             client.clone(),
             info.clone(),

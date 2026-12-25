@@ -50,13 +50,20 @@ Click a row to select it. Double-click to inspect files, peers and trackers. Rig
 
 ## Magnet discovery
 
-A magnet starts a background lookup. The name shown during discovery comes from the link. Flow shows elapsed time, the size of its DHT routing table, and the number of embedded trackers. DHT node counts describe network discovery and do not indicate that a specific file is available. If no peer returns metadata in two minutes, use Retry, Edit link to supply a trusted tracker, or open a torrent file from the publisher. Flow does not automatically send hashes to extra trackers. Direct peer hints in the link are supported. Pending lookups are temporary until you review the files and confirm the transfer.
+Flow looks up the file list in the background. The initial name comes from the magnet. The DHT count shows responsive nodes out of all known nodes. These nodes help locate peers and may have no files themselves. Once Flow verifies the file list, it shows how many peer addresses it found. The footer counts active peer connections for added transfers, so it can still show zero during review.
+
+For a public magnet with no tracker, **Try public tracker…** lets you retry through OpenTrackr. Confirming shares your IP address and the torrent’s info hash with OpenTrackr. Flow keeps using that tracker if you add the transfer. Skip this option for private torrents. Flow never adds a public tracker automatically.
+
+If no peer returns metadata in two minutes, retry, edit the link to supply a trusted tracker, or open a torrent file from the publisher. Direct peer hints in the link are supported. Pending lookups are temporary until you review the files and confirm the transfer.
+
+![Trackerless lookup](screenshots/discovery.png)
+![Verified Arch Linux file list after tracker retry](screenshots/tracker-result.png)
 
 The standalone `cargo run --release --example discovery` diagnostic contacts the public DHT bootstrap nodes for 15 seconds without looking up any torrent. The desktop client caches its routing table locally for subsequent starts.
 
 ## Verification
 
-`make test` runs the local transfer and scheduling tests, Clippy, rustfmt and desktop file validation. `make gui-test` uses Xvfb, a private D-Bus session and temporary files. It exercises two loopback sessions, window resizing, filters, menus, dialogs and pause/resume. On Arch install `xorg-server-xvfb xorg-xauth dbus` for the GUI test. To capture the live test with ImageMagick installed, run the following command.
+`make test` runs the local transfer and scheduling tests, Clippy, rustfmt and desktop file validation. The local swarm test uses a mock HTTP tracker to discover the seeder and verifies the downloaded bytes. It runs independently of the public DHT. `make gui-test` uses Xvfb, a private D-Bus session and temporary files. It exercises two loopback sessions, window resizing, filters, menus, dialogs and pause/resume. On Arch install `xorg-server-xvfb xorg-xauth dbus` for the GUI test. To capture the live test with ImageMagick installed, run the following command.
 
 ```sh
 FLOW_CAPTURE=screenshots/transfers.png FLOW_SIZES=screenshots make gui-test

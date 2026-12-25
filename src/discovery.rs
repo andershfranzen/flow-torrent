@@ -1,6 +1,18 @@
 use super::*;
 use librqbit::Magnet;
 
+const PUBLIC_TRACKER: &str = "udp://tracker.opentrackr.org:1337/announce";
+
+fn with_public_tracker(source: &str) -> Result<String> {
+    let mut link = if source.starts_with("magnet:") {
+        url::Url::parse(source)?
+    } else {
+        url::Url::parse(&format!("magnet:?xt=urn:btih:{source}"))?
+    };
+    link.query_pairs_mut().append_pair("tr", PUBLIC_TRACKER);
+    Ok(link.into())
+}
+
 /// Each lookup owns its cancellation handle. Closing or editing the row drops
 /// the metadata request without interrupting the rest of the session.
 impl App {
@@ -53,7 +65,7 @@ impl App {
         body.append(&note);
         let actions = panel(false, 6);
         actions.set_valign(gtk::Align::Center);
-        if self.win.width() < 370 {
+        if self.win.width() < 435 {
             actions.set_orientation(Vertical)
         }
         block.append(&actions);
@@ -99,6 +111,31 @@ impl App {
         primary.set_visible(false);
         primary.add_css_class("accent");
         actions.append(&primary);
+        let extra = Button::with_label("Try public tracker…");
+        extra.set_visible(trackers == 0);
+        extra.set_tooltip_text(Some("Ask OpenTrackr for peer addresses for this torrent"));
+        let app = self.clone();
+        let dismiss = close.clone();
+        let original = source.clone();
+        let ready = Rc::new(Cell::new(false));
+        let resolved = ready.clone();
+        extra.connect_clicked(move|_|{
+            let confirm=gtk::AlertDialog::builder()
+                .message("Share this info hash with OpenTrackr?")
+                .detail("The public tracker at tracker.opentrackr.org will see your IP address and this torrent’s info hash. If you add the transfer, Flow will keep using this tracker. Only use this for public torrents.")
+                .cancel_button(0).default_button(0).build();
+            confirm.set_buttons(&["Cancel","Use tracker"]);
+            let app=app.clone();let original=original.clone();let dismiss=dismiss.clone();let resolved=resolved.clone();
+            glib::spawn_future_local(async move{
+                if confirm.choose_future(Some(&app.win)).await==Ok(1) && !resolved.get(){
+                    match with_public_tracker(&original){
+                        Ok(link)=>{dismiss();if let Err(e)=app.lookup(link){error(&app.win,e)}},
+                        Err(e)=>error(&app.win,e)
+                    }
+                }
+            });
+        });
+        actions.append(&extra);
         let app = self.clone();
         let dismiss = close.clone();
         let edit = source.clone();
@@ -119,13 +156,10 @@ impl App {
                 return glib::ControlFlow::Break;
             }
             let elapsed = started.elapsed().as_secs();
-            let nodes = app.session.get_dht().map(|d| {
-                let s = d.stats();
-                s.routing_table_size + s.routing_table_size_v6
-            });
+            let nodes = responsive_nodes(&app.session);
             let mut sources = vec![];
-            if let Some(n) = nodes {
-                sources.push(format!("DHT · {n} nodes"))
+            if let Some((good, total)) = nodes {
+                sources.push(format!("DHT {good}/{total} responsive"))
             }
             if app.lan_enabled {
                 sources.push("LAN".into())
@@ -142,10 +176,20 @@ impl App {
                 "Finding peers  ·  {elapsed}s  ·  {}",
                 sources.join("  ·  ")
             ));
-            detail.set_label(if trackers==0&&direct==0&&nodes.is_none(){"DHT is off. Only local peers can respond. Enable DHT in Network settings and restart Flow for internet discovery."}else if nodes==Some(0)&&elapsed>8{"DHT is still connecting. Check UDP connectivity and the selected network interface."}
-            else if elapsed>=15{"No peer has returned the file list yet. You can keep using Flow or edit the link to add a trusted tracker."}
-            else if trackers==0&&direct==0{"This link has no tracker. Waiting for a peer to supply the file list."}
-            else{"Waiting for a peer to supply the file list."});
+            let message = if trackers == 0 && direct == 0 && nodes.is_none() {
+                "DHT is off. Only local peers can respond. Enable DHT in Network settings and restart Flow for internet discovery."
+            } else if matches!(nodes, Some((0, _))) && elapsed >= 10 && trackers == 0 {
+                "No DHT nodes have responded. Check UDP connectivity or try a tracker for a public torrent."
+            } else if elapsed >= 15 && trackers == 0 {
+                "DHT nodes are not torrent peers. No peer has supplied the file list. Try a tracker if this is a public torrent."
+            } else if elapsed >= 15 {
+                "No peer has returned the file list yet. You can keep using Flow or edit the tracker."
+            } else if trackers == 0 && direct == 0 {
+                "This link has no tracker. Waiting for a peer to supply the file list."
+            } else {
+                "Waiting for a peer to supply the file list."
+            };
+            detail.set_label(message);
             glib::ControlFlow::Continue
         };
         let _ = update();
@@ -162,9 +206,15 @@ impl App {
             primary.set_visible(true);
             match result.map_err(anyhow::Error::from).and_then(|r| r) {
                 Ok(meta) => {
+                    ready.set(true);
+                    extra.set_visible(false);
                     let meta = Arc::new(meta);
                     primary.set_label("Review files");
-                    status.set_label("File list ready");
+                    let peers = meta.seen_peers.len();
+                    status.set_label(&format!(
+                        "File list verified  ·  {peers} peer {} found",
+                        if peers == 1 { "address" } else { "addresses" }
+                    ));
                     let count = meta.info.iter_file_details().count();
                     note.set_label(&format!(
                         "{count} {}  ·  {}",
@@ -191,5 +241,27 @@ impl App {
             }
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tracker_retry_preserves_identity_and_existing_parameters() {
+        let hash = "1234567890abcdef1234567890abcdef12345678";
+        for link in [
+            hash.to_string(),
+            format!("magnet:?xt=urn:btih:{hash}&dn=Test%20torrent&so=1"),
+        ] {
+            let result = with_public_tracker(&link).unwrap();
+            let parsed = Magnet::parse(&result).unwrap();
+            assert_eq!(parsed.as_id20().unwrap().as_string(), hash);
+            assert_eq!(parsed.trackers, vec![PUBLIC_TRACKER]);
+            if link.starts_with("magnet:") {
+                assert_eq!(parsed.name.as_deref(), Some("Test torrent"));
+                assert_eq!(parsed.get_select_only(), Some(vec![1]));
+            }
+        }
     }
 }
