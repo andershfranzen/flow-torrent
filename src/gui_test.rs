@@ -628,33 +628,6 @@ fn dashboard() -> Result<()> {
     Ok(())
 }
 
-async fn add_samples(
-    root: &std::path::Path,
-    s: &Arc<Session>,
-    cfg: &mut Config,
-    count: usize,
-) -> Result<()> {
-    for i in 0..count {
-        let path = root.join(format!("Sample {i:03}"));
-        fs::write(&path, i.to_le_bytes())?;
-        let meta = path.with_extension("torrent");
-        create(path, meta.clone(), vec![]).await?;
-        let r = inspect(s.clone(), meta.display().to_string()).await?;
-        cfg.queue.push(r.info_hash.as_string());
-        let h = add(
-            s.clone(),
-            Arc::new(r),
-            cfg.folder.clone(),
-            vec![0],
-            true,
-            false,
-        )
-        .await?;
-        h.wait_until_initialized().await?;
-    }
-    Ok(())
-}
-
 #[test]
 #[ignore = "Run with make queue-test"]
 fn queue_dispatch() -> Result<()> {
@@ -686,7 +659,27 @@ fn queue_dispatch() -> Result<()> {
         )
     };
     let s = rt.block_on(session())?;
-    rt.block_on(add_samples(tmp.path(), &s, &mut cfg, 21))?;
+    rt.block_on(async {
+        for i in 0..21usize {
+            let path = tmp.path().join(format!("Queue {i:03}"));
+            fs::write(&path, i.to_le_bytes())?;
+            let meta = path.with_extension("torrent");
+            create(path, meta.clone(), vec![]).await?;
+            let r = inspect(s.clone(), meta.display().to_string()).await?;
+            cfg.queue.push(r.info_hash.as_string());
+            let h = add(
+                s.clone(),
+                Arc::new(r),
+                cfg.folder.clone(),
+                vec![0],
+                true,
+                false,
+            )
+            .await?;
+            h.wait_until_initialized().await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })?;
     let manual = cfg.queue.pop().unwrap();
     cfg.queue.reverse();
     let order = cfg.queue.clone();
@@ -787,7 +780,19 @@ fn transfer_list_benchmark() -> Result<()> {
         },
     ))?;
     const COUNT: usize = 250;
-    rt.block_on(add_samples(tmp.path(), &s, &mut cfg, COUNT))?;
+    rt.block_on(async {
+        for i in 0..COUNT {
+            let path = tmp.path().join(format!("Sample {i:03}"));
+            fs::write(&path, i.to_le_bytes())?;
+            let meta = path.with_extension("torrent");
+            create(path, meta.clone(), vec![]).await?;
+            let r = inspect(s.clone(), meta.display().to_string()).await?;
+            cfg.queue.push(r.info_hash.as_string());
+            let h = add(s.clone(), Arc::new(r), folder.clone(), vec![0], true, false).await?;
+            h.wait_until_initialized().await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })?;
     let app = gtk::Application::builder()
         .application_id("io.flowtorrent.Benchmark")
         .build();
@@ -797,8 +802,14 @@ fn transfer_list_benchmark() -> Result<()> {
         .default_width(1140)
         .default_height(740)
         .build();
+    // Keep the synthetic queue out of startup dispatch, even if a benchmark
+    // pumps the GTK main loop to include layout and paint.
+    let queued = std::mem::take(&mut cfg.queue);
     let start = Instant::now();
     let a = build(&win, s, cfg);
+    a.busy.set(true);
+    a.cfg.borrow_mut().queue = queued;
+    a.refresh(false);
     eprintln!(
         "{COUNT} queued transfers, build and present: {:?}",
         start.elapsed()
