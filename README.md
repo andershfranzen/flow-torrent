@@ -86,4 +86,4 @@ Try a [Linux distribution torrent](https://archlinux.org/download/), resize the 
 
 ## License
 
-Flow is available under the [MIT License](LICENSE). The vendored librqbit-dht crate remains under the [Apache License 2.0](vendor/librqbit-dht/LICENSE).
+Flow is available under the [MIT License](LICENSE). The vendored [librqbit](vendor/librqbit/LICENSE) and [librqbit-dht](vendor/librqbit-dht/LICENSE) crates remain under the Apache License 2.0.
