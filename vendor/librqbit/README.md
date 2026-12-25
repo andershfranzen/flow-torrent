@@ -7,6 +7,7 @@ See [examples on GitHub](https://github.com/ikatson/rqbit/tree/main/crates/librq
 
 ## Documentation
 [librqbit at docs.rs](https://docs.rs/librqbit/latest/librqbit/)
+
 ## Flow vendoring
 
 Source is the Apache-2.0 [librqbit 9.1.0 crate](https://crates.io/crates/librqbit/9.1.0),
@@ -15,3 +16,12 @@ The published archive has SHA-256
 `4e35a06e481e854f69141928d067406397b3ad7a47bfdc095bc31325f44f5d13`.
 Flow uses the published Cargo manifest, build script, source, resources and
 examples. The optional web UI is omitted.
+
+## Flow session restore patch
+
+In `src/session.rs`, restoring a JSON entry from its cached torrent file
+checks the decoded info hash before opening payload files. Matching entries
+using the default filesystem storage skip the redundant database and torrent
+file writes. A magnet recovered after a cache miss still saves its metadata.
+Run Flow's `json_restore_reuses_only_matching_torrent_files` and `local_swarm`
+tests when updating this patch.

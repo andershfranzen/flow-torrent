@@ -580,6 +580,96 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn json_restore_reuses_only_matching_torrent_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("payload");
+        fs::create_dir(&folder)?;
+        let db = root.path().join("session");
+        let session = || {
+            Session::new_with_opts(
+                folder.clone(),
+                SessionOptions {
+                    dht: None,
+                    disable_local_service_discovery: true,
+                    disable_trackers: true,
+                    persistence: Some(SessionPersistenceConfig::Json {
+                        folder: Some(db.clone()),
+                    }),
+                    fastresume: true,
+                    ..Default::default()
+                },
+            )
+        };
+        let client = session().await?;
+        let seed = async |name: &str| -> Result<_> {
+            let path = folder.join(name);
+            fs::write(&path, name)?;
+            let file = root.path().join(format!("{name}.torrent"));
+            create(path, file.clone(), vec![]).await?;
+            let meta = inspect(client.clone(), file.display().to_string()).await?;
+            let cache = db.join(format!("{}.torrent", meta.info_hash.as_string()));
+            let h = add(
+                client.clone(),
+                Arc::new(meta),
+                folder.clone(),
+                vec![0],
+                name != "live",
+                true,
+            )
+            .await?;
+            h.wait_until_initialized().await?;
+            assert_eq!(fs::read(&cache)?, fs::read(file)?);
+            Ok((h.id(), h.info_hash(), cache))
+        };
+        let paused = seed("paused").await?;
+        let live = seed("live").await?;
+        let (_, _, invalid) = seed("invalid").await?;
+        let (_, _, mismatch) = seed("mismatch").await?;
+        client.stop().await;
+        drop(client);
+
+        fs::write(&invalid, b"invalid")?;
+        let other = root.path().join("other");
+        fs::write(&other, "wrong torrent")?;
+        fs::remove_file(&mismatch)?;
+        create(other, mismatch.clone(), vec![]).await?;
+
+        // Even a byte-identical rewrite would change these timestamps.
+        let json = db.join("session.json");
+        let before = fs::read(&json)?;
+        let files = [&json, &paused.2, &live.2, &invalid, &mismatch];
+        for file in files {
+            fs::File::open(file)?.set_modified(std::time::UNIX_EPOCH)?;
+        }
+        let client = session().await?;
+        assert_eq!(jobs(&client).len(), 2);
+        for (id, hash, _) in [&paused, &live] {
+            let h = client.get((*id).into()).context("missing restored job")?;
+            h.wait_until_initialized().await?;
+            assert_eq!(h.info_hash(), *hash);
+            assert_eq!(h.is_paused(), *id == paused.0);
+            assert!(h.stats().finished);
+        }
+        assert!(!folder.join("other").exists());
+        assert_eq!(fs::read(&json)?, before);
+        for file in files {
+            assert_eq!(fs::metadata(file)?.modified()?, std::time::UNIX_EPOCH);
+        }
+
+        client.delete(paused.0.into(), false).await?;
+        assert!(!paused.2.exists());
+        let h = client.get(live.0.into()).unwrap();
+        client.pause(&h).await?;
+        client.stop().await;
+        drop(h);
+        drop(client);
+        let client = session().await?;
+        assert_eq!(jobs(&client).len(), 1);
+        assert!(client.get(live.0.into()).unwrap().is_paused());
+        Ok(())
+    }
+
     #[test]
     fn schedule_crosses_midnight() {
         let c = Config {
@@ -781,11 +871,12 @@ mod tests {
         // downloader, either for metadata exchange or for the file transfer.
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let tracker = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = tracker.local_addr()?;
         let mut link = url::Url::parse(&magnet(&seed_job))?;
         link.query_pairs_mut()
-            .append_pair("tr", &format!("http://{}/announce", tracker.local_addr()?));
+            .append_pair("tr", &format!("http://{addr}/announce"));
         let peer = seed.listen_addr().unwrap();
-        let server = tokio::spawn(async move {
+        let serve = |tracker: tokio::net::TcpListener| async move {
             let (mut stream, _) = tracker.accept().await?;
             let mut request = [0; 4096];
             let len = stream.read(&mut request).await?;
@@ -801,13 +892,11 @@ mod tests {
             stream.write_all(headers.as_bytes()).await?;
             stream.write_all(&body).await?;
             Ok::<_, anyhow::Error>(())
-        });
-        let resolved = tokio::time::timeout(
-            Duration::from_secs(8),
-            inspect(client.clone(), link.to_string()),
-        )
+        };
+        let (_, resolved) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::try_join!(serve(tracker), inspect(client.clone(), link.to_string()))
+        })
         .await??;
-        server.await??;
         assert_eq!(resolved.info_hash, seed_job.info_hash());
         assert!(resolved.seen_peers.contains(&peer));
         let info = Arc::new(resolved);
@@ -836,7 +925,24 @@ mod tests {
         client.stop().await;
         drop(h);
         drop(client);
-        let client = session(dest.clone(), true).await?;
+        let cache = root
+            .path()
+            .join("session")
+            .join(format!("{}.torrent", seed_job.info_hash().as_string()));
+        let client = if matches!(seed_mode, ListenerMode::TcpOnly) {
+            // Recover a missing cache via the local tracker and persist the resolved bytes.
+            fs::remove_file(&cache)?;
+            let tracker = tokio::net::TcpListener::bind(addr).await?;
+            let (_, client) = tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::try_join!(serve(tracker), session(dest.clone(), true))
+            })
+            .await??;
+            let meta = inspect(client.clone(), cache.display().to_string()).await?;
+            assert_eq!(meta.info_hash, seed_job.info_hash());
+            client
+        } else {
+            session(dest.clone(), true).await?
+        };
         let restored = jobs(&client).pop().context("missing persisted torrent")?;
         restored.wait_until_initialized().await?;
         assert!(restored.is_paused() && restored.stats().finished);
