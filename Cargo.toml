@@ -2,6 +2,7 @@
 name = "flow"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Native GTK4 BitTorrent client for Linux"
 
 [dependencies]
