@@ -67,6 +67,7 @@ popover contents {background:#20223d;border:1px solid #414364;padding:6px;border
 .segments button:checked {background:#403961;color:#eee8ff;}
 .segments button:hover {color:white;}
 .page {padding:12px 4px;}
+textview.peers, textview.peers > text {background:transparent;color:inherit;}
 .filebox listview, .filebox listview > row {background:transparent;color:inherit;}
 .filebox {background:#191b32;border-radius:12px;padding:10px;}
 progressbar.summary progress {background:#b9a6ff;}

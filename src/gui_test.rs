@@ -452,12 +452,13 @@ fn dashboard() -> Result<()> {
         }
         if kind == "details" {
             tab("Peers");
-            assert!(
-                widgets()
-                    .iter()
-                    .filter_map(|w| w.downcast_ref::<Label>())
-                    .any(|l| l.is_mapped() && l.is_selectable() && !l.text().is_empty())
-            );
+            let view = widgets()
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::TextView>().ok())
+                .find(|v| v.is_mapped() && v.has_css_class("peers"))
+                .unwrap();
+            assert!(!view.is_editable());
+            assert!(view.buffer().char_count() > 0);
         }
         popup.close();
         pump(250);
