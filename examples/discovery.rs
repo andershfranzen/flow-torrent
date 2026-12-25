@@ -17,9 +17,11 @@ async fn main() -> anyhow::Result<()> {
     .await?;
     for i in 1..=15 {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        let d = s.get_dht().unwrap().stats();
+        let dht = s.get_dht().unwrap();
+        let d = dht.stats();
+        let (good, known) = dht.responsive_nodes();
         println!(
-            "{i}s  IPv4 nodes {}  IPv6 nodes {}  pending requests {}",
+            "{i}s  responsive {good}/{known}  IPv4 nodes {}  IPv6 nodes {}  pending requests {}",
             d.routing_table_size, d.routing_table_size_v6, d.outstanding_requests
         );
     }

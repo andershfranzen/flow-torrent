@@ -59,11 +59,15 @@ If no peer returns metadata in two minutes, retry, edit the link to supply a tru
 ![Trackerless lookup](screenshots/discovery.png)
 ![Verified Arch Linux file list after tracker retry](screenshots/tracker-result.png)
 
+Flow paces DHT queries, follows referrals closest to the requested hash first and retries unanswered searches with a backoff. The local [DHT engine patch](vendor/librqbit-dht/README.md) describes the limits.
+
+![Verified file list from DHT alone](screenshots/dht-result.png)
+
 The standalone `cargo run --release --example discovery` diagnostic contacts the public DHT bootstrap nodes for 15 seconds without looking up any torrent. The desktop client caches its routing table locally for subsequent starts.
 
 ## Verification
 
-`make test` runs the local transfer and scheduling tests, Clippy, rustfmt and desktop file validation. The local swarm test uses a mock HTTP tracker to discover the seeder and verifies the downloaded bytes. It runs independently of the public DHT. `make gui-test` uses Xvfb, a private D-Bus session and temporary files. It exercises two loopback sessions, window resizing, filters, menus, dialogs and pause/resume. On Arch install `xorg-server-xvfb xorg-xauth dbus` for the GUI test. To capture the live test with ImageMagick installed, run the following command.
+`make test` runs the local transfer and scheduling tests, Clippy, rustfmt and desktop file validation. The local swarm test uses a mock HTTP tracker to discover the seeder and verifies the downloaded bytes. A separate test resolves a trackerless magnet through nine local DHT nodes and verifies metadata from a real loopback seeder. Both tests run independently of the public DHT. `make gui-test` uses Xvfb, a private D-Bus session and temporary files. It exercises two loopback sessions, window resizing, filters, menus, dialogs and pause/resume. On Arch install `xorg-server-xvfb xorg-xauth dbus` for the GUI test. To capture the live test with ImageMagick installed, run the following command.
 
 ```sh
 FLOW_CAPTURE=screenshots/transfers.png FLOW_SIZES=screenshots make gui-test

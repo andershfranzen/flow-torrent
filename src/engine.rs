@@ -162,21 +162,8 @@ impl Config {
         .await
     }
 }
-/// The engine includes unverified contacts in the routing table. Its status
-/// enum is serializable but its module is private in librqbit 9.1.
 pub fn responsive_nodes(session: &Session) -> Option<(usize, usize)> {
-    session.get_dht().map(|dht| {
-        dht.with_routing_tables(|v4, v6| {
-            let now = std::time::Instant::now();
-            let mut good = 0;
-            for node in v4.iter().chain(v6.iter()) {
-                if serde_json::to_value(node.status(now)).is_ok_and(|s| s == "Good") {
-                    good += 1
-                }
-            }
-            (good, v4.len() + v6.len())
-        })
-    })
+    session.get_dht().map(|dht| dht.responsive_nodes())
 }
 pub fn jobs(s: &Session) -> Vec<Job> {
     s.with_torrents(|it| it.map(|(_, h)| h.clone()).collect())
@@ -426,6 +413,107 @@ mod tests {
         for h in [7, 15, 21] {
             assert!(c.limits_at(h).download_bps.is_none());
         }
+    }
+    // Each loopback DHT node knows only the next one. Only the last
+    // get_peers response contains a seeder, beyond the old four-hop limit.
+    #[tokio::test]
+    async fn trackerless_magnet_follows_deep_referrals() -> Result<()> {
+        use tokio::net::UdpSocket;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("sample.bin");
+        fs::write(&path, vec![42; 65536])?;
+        let torrent = root.path().join("sample.torrent");
+        create(path, torrent.clone(), vec![]).await?;
+        let mut sockets = vec![];
+        for _ in 0..9 {
+            sockets.push(UdpSocket::bind("127.0.0.1:0").await?);
+        }
+        let bootstrap = sockets[0].local_addr()?;
+        let session = |dir: PathBuf, dht| {
+            Session::new_with_opts(
+                dir,
+                SessionOptions {
+                    disable_local_service_discovery: true,
+                    disable_trackers: true,
+                    dht,
+                    ipv4_only: true,
+                    listen: Some(ListenerOptions {
+                        listen_addr: "127.0.0.1:0".parse().unwrap(),
+                        ipv4_only: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+        };
+        let seed = session(root.path().to_owned(), None).await?;
+        let meta = inspect(seed.clone(), torrent.display().to_string()).await?;
+        let job = add(
+            seed.clone(),
+            Arc::new(meta),
+            root.path().to_owned(),
+            vec![0],
+            false,
+            true,
+        )
+        .await?;
+        job.wait_until_initialized().await?;
+        let port = seed.listen_addr().unwrap().port();
+        let mut next = None;
+        let mut servers = tokio::task::JoinSet::new();
+        for (index, socket) in sockets.into_iter().enumerate().rev() {
+            let referral = next;
+            next = Some(socket.local_addr()?.port().to_be_bytes());
+            servers.spawn(async move {
+                let mut buf = [0; 1024];
+                loop {
+                    let (len, from) = socket.recv_from(&mut buf).await?;
+                    let packet = &buf[..len];
+                    let Some(t) = packet.windows(5).rposition(|w| w == b"1:t2:") else {
+                        continue;
+                    };
+                    let mut reply = b"d1:rd2:id20:".to_vec();
+                    reply.extend([index as u8; 20]);
+                    if let Some(next_port) = referral {
+                        reply.extend(b"5:nodes26:");
+                        reply.extend([index as u8 + 1; 20]);
+                        reply.extend([127, 0, 0, 1]);
+                        reply.extend(next_port);
+                    } else if packet.windows(9).any(|w| w == b"get_peers") {
+                        reply.extend(b"6:valuesl6:");
+                        reply.extend([127, 0, 0, 1]);
+                        reply.extend(port.to_be_bytes());
+                        reply.push(b'e');
+                    }
+                    reply.extend(b"e1:t2:");
+                    reply.extend(&packet[t + 5..t + 7]);
+                    reply.extend(b"1:y1:re");
+                    socket.send_to(&reply, from).await?;
+                    if referral.is_none() {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+            });
+        }
+        let client = session(
+            root.path().join("client"),
+            Some(DhtSessionConfig {
+                bootstrap_addrs: Some(vec![bootstrap.to_string()]),
+                port: None,
+                persistence: None,
+            }),
+        )
+        .await?;
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(10),
+            inspect(client.clone(), magnet(&job)),
+        )
+        .await??;
+        assert_eq!(resolved.info_hash, job.info_hash());
+        assert!(resolved.seen_peers.contains(&seed.listen_addr().unwrap()));
+        client.stop().await;
+        seed.stop().await;
+        Ok(())
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn local_swarm() -> Result<()> {

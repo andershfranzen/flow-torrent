@@ -21,3 +21,6 @@ debug = 0
 [profile.release]
 opt-level = 2
 strip = true
+
+[patch.crates-io]
+librqbit-dht = { path = "vendor/librqbit-dht" }
