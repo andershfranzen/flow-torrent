@@ -685,20 +685,34 @@ mod tests {
             assert!(c.limits_at(h).download_bps.is_none());
         }
     }
+
+    enum Lookup {
+        Deep,
+        EmptyBootstrap,
+        Disconnect,
+    }
+
     // Each loopback DHT node knows only the next one. Only the last
     // get_peers response contains a seeder, beyond the old four-hop limit.
     #[tokio::test]
     async fn trackerless_magnet_follows_deep_referrals() -> Result<()> {
-        resolve_chain(false).await
+        resolve_chain(Lookup::Deep).await
     }
 
     #[tokio::test]
     async fn trackerless_magnet_recovers_without_cached_contacts() -> Result<()> {
-        resolve_chain(true).await
+        resolve_chain(Lookup::EmptyBootstrap).await
     }
 
-    async fn resolve_chain(empty_bootstrap: bool) -> Result<()> {
+    #[tokio::test]
+    async fn trackerless_magnet_retries_a_rediscovered_disconnected_peer() -> Result<()> {
+        resolve_chain(Lookup::Disconnect).await
+    }
+
+    async fn resolve_chain(case: Lookup) -> Result<()> {
         use tokio::net::UdpSocket;
+        let empty_bootstrap = matches!(case, Lookup::EmptyBootstrap);
+        let disconnect = matches!(case, Lookup::Disconnect);
         let root = tempfile::tempdir()?;
         let path = root.path().join("sample.bin");
         fs::write(&path, vec![42; 65536])?;
@@ -738,9 +752,26 @@ mod tests {
         )
         .await?;
         job.wait_until_initialized().await?;
-        let port = seed.listen_addr().unwrap().port();
-        let mut next = None;
         let mut servers = tokio::task::JoinSet::new();
+        let seeder = seed.listen_addr().unwrap();
+        let peer = if disconnect {
+            // Close the first handshake. Only a second connection to the
+            // same advertised address can reach the real seeder.
+            let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = proxy.local_addr()?;
+            servers.spawn(async move {
+                drop(proxy.accept().await?);
+                let (mut client, _) = proxy.accept().await?;
+                let mut backend = tokio::net::TcpStream::connect(seeder).await?;
+                tokio::io::copy_bidirectional(&mut client, &mut backend).await?;
+                Ok::<_, anyhow::Error>(())
+            });
+            addr
+        } else {
+            seeder
+        };
+        let port = peer.port();
+        let mut next = None;
         for (index, socket) in sockets.into_iter().enumerate().rev() {
             let referral = next;
             next = Some(socket.local_addr()?.port().to_be_bytes());
@@ -774,7 +805,7 @@ mod tests {
                     reply.extend(&packet[t + 5..t + 7]);
                     reply.extend(b"1:y1:re");
                     socket.send_to(&reply, from).await?;
-                    if referral.is_none() {
+                    if referral.is_none() && !disconnect {
                         return Ok::<_, anyhow::Error>(());
                     }
                 }
@@ -800,7 +831,7 @@ mod tests {
         assert_eq!(peers, 1);
         assert_eq!(refreshes, usize::from(empty_bootstrap));
         assert_eq!(resolved.info_hash, job.info_hash());
-        assert!(resolved.seen_peers.contains(&seed.listen_addr().unwrap()));
+        assert_eq!(resolved.seen_peers, vec![peer]);
         client.stop().await;
         seed.stop().await;
         Ok(())

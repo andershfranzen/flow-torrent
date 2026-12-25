@@ -25,3 +25,12 @@ using the default filesystem storage skip the redundant database and torrent
 file writes. A magnet recovered after a cache miss still saves its metadata.
 Run Flow's `json_restore_reuses_only_matching_torrent_files` and `local_swarm`
 tests when updating this patch.
+
+## Flow metadata handshake patch
+
+In `src/dht_utils.rs`, a lookup can retry one peer if the connection closed
+during the BitTorrent handshake and discovery supplies that address again
+at least two seconds later. The retry uses the existing connection limit
+and lookup deadline. Run Flow's
+`trackerless_magnet_retries_a_rediscovered_disconnected_peer` test when
+updating this patch.

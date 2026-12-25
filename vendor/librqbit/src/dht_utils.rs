@@ -1,9 +1,17 @@
-use std::{collections::HashSet, net::SocketAddr, sync::Arc};
+// Modified by Flow to retry one rediscovered peer after a metadata handshake disconnect.
+use std::{
+    collections::{HashMap, HashSet},
+    io::ErrorKind,
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Context;
 use buffers::ByteBufOwned;
-use futures::{Stream, StreamExt, stream::FuturesUnordered};
+use futures::{Stream, StreamExt, TryFutureExt, stream::FuturesUnordered};
 use librqbit_core::torrent_metainfo::TorrentMetaV1Info;
+use tokio::time::Instant;
 use tracing::{Instrument, debug, debug_span};
 
 use crate::{
@@ -25,6 +33,17 @@ pub enum ReadMetainfoResult<Rx> {
         #[allow(dead_code)]
         seen: HashSet<SocketAddr>,
     },
+}
+
+fn handshake_disconnected(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<crate::Error>() {
+        Some(crate::Error::PeerDisconnectedReadingHandshake) => true,
+        Some(crate::Error::ReadHandshake(e) | crate::Error::WriteHandshake(e)) => matches!(
+            e.kind(),
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
+        ),
+        _ => false,
+    }
 }
 
 pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unpin>(
@@ -66,11 +85,16 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
         }
     };
 
+    let read = |addr| read_info_guarded(addr).map_err(move |e| (addr, e));
+    // Allow one extra attempt per lookup, only if discovery supplies a disconnected
+    // peer again after a cooldown. Keep seen intact for the eventual torrent.
+    let mut retry_after = Some(HashMap::new());
     let mut unordered = FuturesUnordered::new();
 
     for a in initial_addrs {
-        seen.insert(a);
-        unordered.push(read_info_guarded(a));
+        if seen.insert(a) {
+            unordered.push(read(a));
+        }
     }
 
     let mut addrs_completed = false;
@@ -84,7 +108,10 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
             done = unordered.next(), if !unordered.is_empty() => {
                 match done {
                     Some(Ok((info, info_bytes))) => return ReadMetainfoResult::Found { info, info_bytes, seen, rx: addrs },
-                    Some(Err(e)) => {
+                    Some(Err((addr, e))) => {
+                        if let Some(failed) = &mut retry_after && handshake_disconnected(&e) {
+                            failed.insert(addr, Instant::now() + Duration::from_secs(2));
+                        }
                         debug!("{:#}", e);
                     },
                     None => unreachable!()
@@ -94,9 +121,16 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
             next_addr = addrs.next(), if !addrs_completed => {
                 match next_addr {
                     Some(addr) => {
-                        if seen.insert(addr) {
-                            unordered.push(read_info_guarded(addr));
+                        if !seen.insert(addr) {
+                            let Some(deadline) = retry_after.as_ref().and_then(|f| f.get(&addr)) else {
+                                continue;
+                            };
+                            if Instant::now() < *deadline {
+                                continue;
+                            }
+                            retry_after = None;
                         }
+                        unordered.push(read(addr));
                         continue;
                     },
                     None => {
