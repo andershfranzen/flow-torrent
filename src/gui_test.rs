@@ -122,6 +122,14 @@ fn dashboard() -> Result<()> {
     };
     pump(350);
     assert_eq!(a.rows.borrow().len(), 5);
+    let before = a.graphs[0].sample_count();
+    pump(1000);
+    let samples = a.graphs[0].sample_count().saturating_sub(before);
+    eprintln!("Download graph recorded {samples} samples in one second");
+    assert!(
+        samples >= 5,
+        "graph should sample independently of the row refresh"
+    );
     a.query.set_text("Alpine");
     a.refresh(false);
     assert_eq!(

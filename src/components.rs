@@ -3,6 +3,7 @@ use gtk::{
     DrawingArea,
     cairo::{LineCap, LineJoin, LinearGradient},
 };
+use std::time::Instant;
 
 fn motion(w: &impl IsA<gtk::Widget>) -> bool {
     w.is_mapped() && w.settings().is_gtk_enable_animations()
@@ -72,32 +73,58 @@ impl Meter {
     }
 }
 
+pub const RATE_INTERVAL: Duration = Duration::from_millis(125);
+const RATE_WINDOW: Duration = Duration::from_millis(750);
+const HISTORY: Duration = Duration::from_secs(48);
+
+#[derive(Default)]
+pub struct Rates(VecDeque<(Instant, [u64; 2])>);
+
+impl Rates {
+    // Use elapsed time rather than assuming GLib dispatched the timer on time.
+    pub fn sample(&mut self, now: Instant, bytes: [u64; 2]) -> [u64; 2] {
+        while self.0.len() > 1 && now.duration_since(self.0[1].0) >= RATE_WINDOW {
+            self.0.pop_front();
+        }
+        let rates = match self.0.front() {
+            Some(&(start, old)) if now > start && now - start < Duration::from_secs(2) => {
+                let seconds = (now - start).as_secs_f64();
+                std::array::from_fn(|i| {
+                    (bytes[i].saturating_sub(old[i]) as f64 / seconds).round() as u64
+                })
+            }
+            _ => [0; 2],
+        };
+        self.0.push_back((now, bytes));
+        rates
+    }
+}
+
 pub struct History {
     pub widget: DrawingArea,
-    samples: Rc<RefCell<VecDeque<u64>>>,
-    phase: Rc<Cell<f64>>,
+    samples: Rc<RefCell<VecDeque<(Instant, u64)>>>,
+    animating: Rc<Cell<bool>>,
 }
 impl History {
     pub fn new(download: bool) -> Self {
         let widget = DrawingArea::new();
         widget.set_content_height(44);
         flex(&widget);
-        let phase = Rc::new(Cell::new(1.));
-        let offset = phase.clone();
-        let samples = Rc::new(RefCell::new(VecDeque::from(vec![0u64; 49])));
+        let samples = Rc::new(RefCell::new(VecDeque::<(Instant, u64)>::new()));
         let values = samples.clone();
         widget.set_tooltip_text(Some("Transfer speed over the last 48 seconds"));
-        widget.set_draw_func(move |_, c, w, h| {
+        widget.set_draw_func(move |widget, c, w, h| {
             let s = values.borrow();
-            let peak = s.iter().copied().max().unwrap_or(0);
+            let peak = s.iter().map(|&(_, v)| v).max().unwrap_or(0);
             let width = w as f64;
             let height = h as f64;
+            let baseline = height - 4.;
             if peak == 0 {
                 c.set_source_rgba(0.64, 0.68, 0.90, 0.26);
                 c.set_line_width(1.5);
                 c.set_dash(&[2., 4.], 0.);
-                c.move_to(0., height - 3.);
-                c.line_to(width, height - 3.);
+                c.move_to(0., baseline);
+                c.line_to(width, baseline);
                 let _ = c.stroke();
                 return;
             }
@@ -106,55 +133,95 @@ impl History {
             } else {
                 (1., 0.60, 0.55)
             };
-            let dx = (width - 8.) / 47.;
-            let step = offset.get();
-            let y = |j: usize| height - 4. - (height - 9.) * s[j] as f64 / peak as f64;
-            let x = |j: usize| 4. + (j as f64 - step) * dx;
-            let mut py = y(0);
-            c.move_to(x(0), py);
-            for j in 1..49 {
-                let mid = x(j) - dx / 2.;
-                let next = y(j);
-                c.curve_to(mid, py, mid, next, x(j), next);
-                py = next;
+            // Render one sample behind so the leading dot moves continuously
+            // between measured values without predicting future throughput.
+            let now = Instant::now();
+            let lag = if motion(widget) {
+                RATE_INTERVAL.as_secs_f64()
+            } else {
+                0.
+            };
+            let right = width - 4.;
+            let scale = (width - 8.).max(1.) / HISTORY.as_secs_f64();
+            let mut px = 0.;
+            let mut py = baseline;
+            c.move_to(px, py);
+            for &(at, value) in s.iter() {
+                let x = right - (now.duration_since(at).as_secs_f64() - lag) * scale;
+                let y = baseline - (height - 9.) * value as f64 / peak as f64;
+                if x > right {
+                    py += (y - py) * ((right - px) / (x - px)).clamp(0., 1.);
+                    break;
+                }
+                let mid = (px + x) / 2.;
+                c.curve_to(mid, py, mid, y, x, y);
+                px = x;
+                py = y;
             }
+            c.line_to(right, py);
             c.set_line_width(2.);
             c.set_line_cap(LineCap::Round);
             c.set_line_join(LineJoin::Round);
             c.set_source_rgb(r, g, b);
             let _ = c.stroke_preserve();
-            c.line_to(x(48), height);
-            c.line_to(x(0), height);
+            c.line_to(right, height);
+            c.line_to(0., height);
             c.close_path();
             let fill = LinearGradient::new(0., 0., 0., height);
             fill.add_color_stop_rgba(0., r, g, b, 0.30);
             fill.add_color_stop_rgba(1., r, g, b, 0.01);
             let _ = c.set_source(&fill);
             let _ = c.fill();
-            c.arc(x(48), py, 3., 0., std::f64::consts::TAU);
-            c.set_source_rgb(r, g, b);
+            c.arc(right, py, 3., 0., std::f64::consts::TAU);
             let _ = c.fill();
         });
         Self {
             widget,
             samples,
-            phase,
+            animating: Default::default(),
         }
     }
-    pub fn push(&self, value: u64) {
+    #[cfg(test)]
+    pub fn sample_count(&self) -> usize {
+        self.samples.borrow().len()
+    }
+    pub fn push(&self, now: Instant, value: u64) {
         let mut samples = self.samples.borrow_mut();
-        if value == 0 && samples.iter().all(|v| *v == 0) {
+        let idle = samples.len() <= 1 && samples.back().is_none_or(|&(_, v)| v == 0);
+        while samples
+            .front()
+            .is_some_and(|&(at, _)| now - at > HISTORY + RATE_INTERVAL)
+        {
+            samples.pop_front();
+        }
+        samples.push_back((now, value));
+        if value == 0 && samples.iter().all(|&(_, v)| v == 0) {
+            samples.clear();
+            samples.push_back((now, 0));
+            if !idle {
+                self.widget.queue_draw();
+            }
             return;
         }
-        samples.pop_front();
-        samples.push_back(value);
         drop(samples);
-        let phase = self.phase.clone();
-        let weak = self.widget.downgrade();
-        ease(&self.widget, 440, move |t| {
-            phase.set(t);
-            if let Some(g) = weak.upgrade() {
-                g.queue_draw()
+        self.widget.queue_draw();
+        if !motion(&self.widget) || self.animating.replace(true) {
+            return;
+        }
+        let values = self.samples.clone();
+        let active = self.animating.clone();
+        self.widget.add_tick_callback(move |widget, _| {
+            widget.queue_draw();
+            if !motion(widget)
+                || values
+                    .borrow()
+                    .back()
+                    .is_none_or(|&(at, _)| at.elapsed() >= RATE_INTERVAL)
+            {
+                active.set(false);
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
             }
         });
     }
@@ -447,5 +514,32 @@ impl StatusIcon {
         self.widget.set_tooltip_text(Some(s));
         self.widget.queue_draw();
         fade(&self.widget)
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+    #[test]
+    fn rates_track_real_time_and_expire_when_idle() {
+        let start = Instant::now();
+        let mut rates = Rates::default();
+        assert_eq!(rates.sample(start, [500, 300]), [0, 0]);
+        assert_eq!(
+            rates.sample(start + RATE_INTERVAL, [625, 550]),
+            [1000, 2000]
+        );
+        assert_eq!(
+            rates.sample(start + Duration::from_millis(400), [900, 1100]),
+            [1000, 2000]
+        );
+        assert_eq!(
+            rates.sample(start + Duration::from_millis(1150), [900, 1100]),
+            [0, 0]
+        );
+        assert_eq!(
+            rates.sample(start + Duration::from_secs(5), [9000, 12000]),
+            [0, 0]
+        );
     }
 }

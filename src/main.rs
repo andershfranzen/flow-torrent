@@ -400,8 +400,8 @@ impl App {
             }
         });
         let query = self.query.text().to_lowercase();
-        let (mut down, mut up, mut active, mut seed, mut peers, mut done, mut total, mut visible) =
-            (0, 0, 0, 0, 0, 0, 0, 0);
+        let (mut active, mut seed, mut peers, mut done, mut total, mut visible) =
+            (0, 0, 0, 0, 0, 0);
         let mut prev = None;
         let mut selected_visible = false;
         for (h, st) in &all {
@@ -419,8 +419,6 @@ impl App {
                     )
                 })
                 .unwrap_or_default();
-            down += d;
-            up += u;
             peers += p;
             done += st.progress_bytes;
             total += st.total_bytes;
@@ -577,8 +575,6 @@ impl App {
         self.list.set_visible(visible > 0);
         self.empty
             .set_visible(visible == 0 && self.pending.borrow().is_empty());
-        self.metrics[0].set_label(&format!("{}/s", size(down)));
-        self.metrics[1].set_label(&format!("{}/s", size(up)));
         self.metrics[2].set_label(&format!("{active} active"));
         self.metrics[3].set_label(&size(done));
         let downloading = all
@@ -599,10 +595,6 @@ impl App {
             format!("{} queued  ·  {pending} pending", cfg.queue.len())
         });
         self.notes[3].set_label(&format!("of {} selected", size(total)));
-        if tick {
-            self.graphs[0].push(down);
-            self.graphs[1].push(up);
-        }
         self.gauges[0].update(active as f64 / all.len().max(1) as f64);
         self.gauges[1].update(done as f64 / total.max(1) as f64);
         let peer_label = if peers == 1 { "peer" } else { "peers" };
@@ -1051,6 +1043,27 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
         false
     });
     win.add_controller(drop);
+    let weak = Rc::downgrade(&a);
+    let mut rates = Rates::default();
+    let mut last = [u64::MAX; 2];
+    let mut sample = move || {
+        let Some(app) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        let counters = app.session.stats_snapshot().counters;
+        let now = std::time::Instant::now();
+        let speeds = rates.sample(now, [counters.fetched_bytes, counters.uploaded_bytes]);
+        for (i, speed) in speeds.into_iter().enumerate() {
+            if last[i] != speed {
+                app.metrics[i].set_label(&format!("{}/s", size(speed)));
+                last[i] = speed;
+            }
+            app.graphs[i].push(now, speed);
+        }
+        glib::ControlFlow::Continue
+    };
+    let _ = sample();
+    glib::timeout_add_local(RATE_INTERVAL, sample);
     let app = a.clone();
     glib::timeout_add_seconds_local(1, move || {
         if app.cfg.borrow().scheduled {
