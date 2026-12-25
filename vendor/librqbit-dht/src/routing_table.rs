@@ -1,3 +1,4 @@
+// Modified by Flow to drop failed cached nodes and count replacements correctly.
 use std::{net::SocketAddr, time::Instant};
 
 use librqbit_core::hash_id::Id20;
@@ -377,7 +378,7 @@ pub struct RoutingTableNode {
     last_response: Option<Instant>,
     #[serde(skip)]
     last_query: Option<Instant>,
-    #[serde(skip)]
+    #[serde(default)]
     errors_in_a_row: usize,
 }
 
@@ -492,6 +493,16 @@ impl RoutingTable {
     pub fn len(&self) -> usize {
         self.size
     }
+    pub(crate) fn prune_failed(&mut self) {
+        for bucket in &mut self.buckets.data {
+            if let BucketTreeNodeData::Leaf(leaf) = &mut bucket.data {
+                leaf.nodes.retain(|node| node.errors_in_a_row < 2);
+            }
+        }
+        self.size = self.iter().count();
+        self.buckets.size = self.size;
+    }
+
     pub fn sorted_by_distance_from(&self, id: Id20, now: Instant) -> Vec<&RoutingTableNode> {
         let mut result = Vec::with_capacity(self.size);
         for node in self.buckets.iter() {
@@ -520,13 +531,7 @@ impl RoutingTable {
 
     pub fn add_node(&mut self, id: Id20, addr: SocketAddr) -> InsertResult {
         let res = self.buckets.add_node(&self.id, id, addr);
-        let replaced = match &res {
-            InsertResult::WasExisting => false,
-            InsertResult::ReplacedBad(..) => true,
-            InsertResult::Added => true,
-            InsertResult::Ignored => false,
-        };
-        if replaced {
+        if matches!(res, InsertResult::Added) {
             self.size += 1;
         }
         res

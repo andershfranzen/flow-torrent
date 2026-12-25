@@ -418,6 +418,15 @@ mod tests {
     // get_peers response contains a seeder, beyond the old four-hop limit.
     #[tokio::test]
     async fn trackerless_magnet_follows_deep_referrals() -> Result<()> {
+        resolve_chain(false).await
+    }
+
+    #[tokio::test]
+    async fn trackerless_magnet_recovers_without_cached_contacts() -> Result<()> {
+        resolve_chain(true).await
+    }
+
+    async fn resolve_chain(empty_bootstrap: bool) -> Result<()> {
         use tokio::net::UdpSocket;
         let root = tempfile::tempdir()?;
         let path = root.path().join("sample.bin");
@@ -466,6 +475,7 @@ mod tests {
             next = Some(socket.local_addr()?.port().to_be_bytes());
             servers.spawn(async move {
                 let mut buf = [0; 1024];
+                let mut withhold = empty_bootstrap && index == 0;
                 loop {
                     let (len, from) = socket.recv_from(&mut buf).await?;
                     let packet = &buf[..len];
@@ -474,7 +484,11 @@ mod tests {
                     };
                     let mut reply = b"d1:rd2:id20:".to_vec();
                     reply.extend([index as u8; 20]);
-                    if let Some(next_port) = referral {
+                    if withhold {
+                        // A valid but empty initial response must not strand the lookup.
+                        reply.extend(b"5:nodes0:");
+                        withhold = false;
+                    } else if let Some(next_port) = referral {
                         reply.extend(b"5:nodes26:");
                         reply.extend([index as u8 + 1; 20]);
                         reply.extend([127, 0, 0, 1]);
@@ -504,11 +518,16 @@ mod tests {
             }),
         )
         .await?;
+        let progress = client.get_dht().unwrap().watch_lookup(job.info_hash());
         let resolved = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(18),
             inspect(client.clone(), magnet(&job)),
         )
         .await??;
+        let (replies, peers, refreshes) = progress.counts();
+        assert!(replies >= 7);
+        assert_eq!(peers, 1);
+        assert_eq!(refreshes, usize::from(empty_bootstrap));
         assert_eq!(resolved.info_hash, job.info_hash());
         assert!(resolved.seen_peers.contains(&seed.listen_addr().unwrap()));
         client.stop().await;

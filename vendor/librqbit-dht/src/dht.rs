@@ -6,7 +6,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc,
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicU16, AtomicUsize, Ordering},
     },
     task::Poll,
     time::{Duration, Instant},
@@ -129,6 +129,12 @@ impl RecursiveRequestCallbacks for RecursiveRequestCallbacksGetPeers {
         resp: &crate::Result<ResponseOrError>,
     ) {
         if let Ok(ResponseOrError::Response(reply)) = resp {
+            if let Some(progress) = req.dht.observer(req.info_hash) {
+                progress.replies.fetch_add(1, Ordering::Relaxed);
+                if let Some(peers) = &reply.values {
+                    progress.peers.write().extend(peers.iter().map(|p| p.0));
+                }
+            }
             let mut table = req.dht.get_table_for_addr(addr).write();
             table.add_node(reply.id, addr);
             table.mark_response(&reply.id, now());
@@ -364,28 +370,50 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
             "get_peers",
             async move {
                 let mut retry = Duration::from_secs(5);
+                let mut next_refresh = now() + Duration::from_secs(8);
+                let mut needs_refresh = true;
                 loop {
                     // Start a fresh search on retry, even if the previous closest
                     // nodes were silent. Bootstrap can still be running here.
                     this.useful_nodes.write().clear();
-                    let roots = this.get_peers_root(is_v4)?;
+                    let mut roots = 0;
+                    if needs_refresh
+                        && now() >= next_refresh
+                        && (is_v4 || this.dht.routing_table_v6.read().len() > 0)
+                    {
+                        next_refresh = now() + REQUERY_INTERVAL;
+                        roots = this.fresh_roots(is_v4).await;
+                    }
+                    if roots == 0 {
+                        roots = this.get_peers_root(is_v4)?;
+                    }
                     if roots == 0 {
                         tokio::time::sleep(Duration::from_secs(1)).await;
                         continue;
                     }
                     let mut queue = BTreeSet::new();
                     let mut asked = HashSet::new();
+                    let round_start = now();
                     let mut requests = FuturesUnordered::new();
                     loop {
                         while let Ok((Some(id), addr, depth)) = node_rx.try_recv() {
                             if !asked.contains(&addr) {
-                                queue.insert((id.distance(&this.info_hash), id, addr, depth));
+                                queue.insert((
+                                    depth == 0,
+                                    id.distance(&this.info_hash),
+                                    id,
+                                    addr,
+                                    depth,
+                                ));
                             }
                         }
                         // Follow the closest referrals before spending bandwidth
                         // on siblings. Never let a chain of referrals run forever.
-                        while requests.len() < 3 && asked.len() < 32 {
-                            let Some((_, id, addr, depth)) = queue.pop_first() else {
+                        while requests.len() < 3
+                            && asked.len() < 32
+                            && round_start.elapsed() < Duration::from_secs(10)
+                        {
+                            let Some((_, _, id, addr, depth)) = queue.pop_first() else {
                                 break;
                             };
                             if asked.insert(addr) {
@@ -397,6 +425,9 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
                         }
                     }
                     let found = this.useful_nodes.read().iter().any(|n| n.returned_peers);
+                    // A peer address alone does not mean metadata was retrieved.
+                    let found = found && this.dht.observer(this.info_hash).is_none();
+                    needs_refresh = !found;
                     tokio::time::sleep(if found { REQUERY_INTERVAL } else { retry }).await;
                     retry = if found {
                         Duration::from_secs(5)
@@ -406,6 +437,63 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
                 }
             },
         )
+    }
+
+    // A cached table can keep returning the same unresponsive contacts.
+    // Ask a configured bootstrap node for new referrals using our node ID,
+    // keeping the torrent hash out of the bootstrap request.
+    async fn fresh_roots(&self, is_v4: bool) -> usize {
+        if let Some(progress) = self.dht.observer(self.info_hash) {
+            progress.refreshes.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut queries = FuturesUnordered::new();
+        for host in &self.dht.bootstrap_addrs {
+            queries.push(async move {
+                let addr = tokio::net::lookup_host(host)
+                    .await
+                    .ok()?
+                    .find(|a| a.is_ipv4() == is_v4)?;
+                let ResponseOrError::Response(reply) = self
+                    .dht
+                    .request(Request::FindNode(self.dht.id), addr)
+                    .await
+                    .ok()?
+                else {
+                    return None;
+                };
+                Some(reply)
+            });
+        }
+        let search = async {
+            while let Some(response) = queries.next().await {
+                let Some(reply) = response else { continue };
+                let mut count = 0;
+                for node in reply
+                    .nodes
+                    .iter()
+                    .flat_map(|n| n.iter().map(|n| n.as_socketaddr()))
+                    .chain(
+                        reply
+                            .nodes6
+                            .iter()
+                            .flat_map(|n| n.iter().map(|n| n.as_socketaddr())),
+                    )
+                    .filter(|n| n.addr.is_ipv4() == is_v4)
+                    .take(8)
+                {
+                    if self.node_tx.send((Some(node.id), node.addr, 0)).is_ok() {
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    return count;
+                }
+            }
+            0
+        };
+        tokio::time::timeout(Duration::from_secs(4), search)
+            .await
+            .unwrap_or(0)
     }
 
     fn get_peers_root(&self, is_v4: bool) -> crate::Result<usize> {
@@ -419,6 +507,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
             .read()
             .sorted_by_distance_from(self.info_hash, now())
             .iter()
+            .filter(|n| !matches!(n.status(now()), NodeStatus::Bad))
             .map(|n| (n.id(), n.addr()))
             .take(8)
         {
@@ -594,7 +683,26 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
     }
 }
 
+#[derive(Default)]
+pub struct LookupProgress {
+    replies: AtomicUsize,
+    peers: RwLock<HashSet<SocketAddr>>,
+    refreshes: AtomicUsize,
+}
+
+impl LookupProgress {
+    pub fn counts(&self) -> (usize, usize, usize) {
+        (
+            self.replies.load(Ordering::Relaxed),
+            self.peers.read().len(),
+            self.refreshes.load(Ordering::Relaxed),
+        )
+    }
+}
+
 pub struct DhtState {
+    bootstrap_addrs: Vec<String>,
+    observers: DashMap<Id20, std::sync::Weak<LookupProgress>>,
     id: Id20,
     next_transaction_id: AtomicU16,
 
@@ -626,11 +734,15 @@ impl DhtState {
         peer_store: PeerStore,
         cancellation_token: CancellationToken,
     ) -> Self {
-        let routing_table_v4 = routing_table_v4.unwrap_or_else(|| RoutingTable::new(id, None));
-        let routing_table_v6 = routing_table_v6.unwrap_or_else(|| RoutingTable::new(id, None));
+        let mut routing_table_v4 = routing_table_v4.unwrap_or_else(|| RoutingTable::new(id, None));
+        let mut routing_table_v6 = routing_table_v6.unwrap_or_else(|| RoutingTable::new(id, None));
+        routing_table_v4.prune_failed();
+        routing_table_v6.prune_failed();
         Self {
             id,
             next_transaction_id: AtomicU16::new(0),
+            bootstrap_addrs: Vec::new(),
+            observers: Default::default(),
             inflight_by_transaction_id: Default::default(),
             routing_table_v4: RwLock::new(routing_table_v4),
             routing_table_v6: RwLock::new(routing_table_v6),
@@ -1145,7 +1257,12 @@ impl DhtWorker {
             &self.dht.routing_table_v6
         };
         let mut futs = FuturesUnordered::new();
-        let mut interval = tokio::time::interval(INACTIVITY_TIMEOUT / 4);
+        // Avoid queuing the whole saved table ahead of a startup magnet.
+        // Lookups validate their own contacts before periodic maintenance.
+        let mut interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(45),
+            INACTIVITY_TIMEOUT / 4,
+        );
         let (tx, mut rx) = unbounded_channel();
         let looper = async {
             let mut iteration = 0;
@@ -1172,7 +1289,7 @@ impl DhtWorker {
         loop {
             tokio::select! {
                 _ = &mut looper => {},
-                r = rx.recv() => {
+                r = rx.recv(), if futs.len() < 2 => {
                     let (id, addr) = r.unwrap();
                     futs.push(async move {
                         table.write().mark_outgoing_request(&id, now());
@@ -1377,7 +1494,7 @@ impl DhtState {
             let token = config.cancellation_token.take().unwrap_or_default();
 
             let (in_tx, in_rx) = unbounded_channel();
-            let state = Arc::new(Self::new_internal(
+            let mut state = Self::new_internal(
                 peer_id,
                 in_tx,
                 config.routing_table,
@@ -1385,7 +1502,9 @@ impl DhtState {
                 listen_addr,
                 config.peer_store.unwrap_or_else(|| PeerStore::new(peer_id)),
                 token,
-            ));
+            );
+            state.bootstrap_addrs = bootstrap_addrs.clone();
+            let state = Arc::new(state);
 
             spawn_with_cancel(
                 debug_span!("dht"),
@@ -1414,6 +1533,17 @@ impl DhtState {
 
     pub fn listen_addr(&self) -> SocketAddr {
         self.listen_addr
+    }
+
+    pub fn watch_lookup(&self, hash: Id20) -> Arc<LookupProgress> {
+        self.observers.retain(|_, v| v.strong_count() > 0);
+        let progress = Arc::new(LookupProgress::default());
+        self.observers.insert(hash, Arc::downgrade(&progress));
+        progress
+    }
+
+    fn observer(&self, hash: Id20) -> Option<Arc<LookupProgress>> {
+        self.observers.get(&hash)?.upgrade()
     }
 
     pub fn responsive_nodes(&self) -> (usize, usize) {

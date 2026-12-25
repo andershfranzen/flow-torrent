@@ -50,7 +50,7 @@ Click a row to select it. Double-click to inspect files, peers and trackers. Rig
 
 ## Magnet discovery
 
-Flow looks up the file list in the background. The initial name comes from the magnet. The DHT count shows responsive nodes out of all known nodes. These nodes help locate peers and may have no files themselves. Once Flow verifies the file list, it shows how many peer addresses it found. The footer counts active peer connections for added transfers, so it can still show zero during review.
+Flow looks up the file list in the background. The initial name comes from the magnet. The DHT count shows responsive nodes out of all known nodes. These nodes help locate peers and may have no files themselves. During lookup, Flow reports replies for the specific magnet and the number of unique peer addresses returned by DHT. A peer still needs to supply a file list that matches the magnet hash. Once verified, Flow shows the address count from all discovery sources. The footer counts active peer connections for added transfers, so it can still show zero during review.
 
 For a public magnet with no tracker, **Try public tracker…** lets you retry through OpenTrackr. Confirming shares your IP address and the torrent’s info hash with OpenTrackr. Flow keeps using that tracker if you add the transfer. Skip this option for private torrents. Flow never adds a public tracker automatically.
 
@@ -59,7 +59,7 @@ If no peer returns metadata in two minutes, retry, edit the link to supply a tru
 ![Trackerless lookup](screenshots/discovery.png)
 ![Verified Arch Linux file list after tracker retry](screenshots/tracker-result.png)
 
-Flow paces DHT queries, follows referrals closest to the requested hash first and retries unanswered searches with a backoff. The local [DHT engine patch](vendor/librqbit-dht/README.md) describes the limits.
+Flow discards repeatedly failed contacts on startup, paces DHT queries and follows nearby referrals. If discovery stalls, Flow requests fresh contacts from the configured DHT bootstrap servers and retries with a backoff. This does not add a tracker. The local [DHT engine patch](vendor/librqbit-dht/README.md) describes the limits.
 
 ![Verified file list from DHT alone](screenshots/dht-result.png)
 

@@ -79,6 +79,7 @@ impl App {
         fade(&block);
         let started = std::time::Instant::now();
         let session = self.session.clone();
+        let progress = session.get_dht().map(|d| d.watch_lookup(hash));
         let request = source.clone();
         let no_source =
             trackers == 0 && direct == 0 && session.get_dht().is_none() && !self.lan_enabled;
@@ -172,11 +173,33 @@ impl App {
                 1 => "1 tracker".into(),
                 n => format!("{n} trackers"),
             });
+            let (replies, peers, refreshes) =
+                progress.as_ref().map(|p| p.counts()).unwrap_or_default();
+            let phase = if peers > 0 {
+                "Getting file list"
+            } else {
+                "Finding peers"
+            };
             state.set_label(&format!(
-                "Finding peers  ·  {elapsed}s  ·  {}",
+                "{phase}  ·  {elapsed}s  ·  {}",
                 sources.join("  ·  ")
             ));
-            let message = if trackers == 0 && direct == 0 && nodes.is_none() {
+            let progress_text;
+            let message = if peers > 0 {
+                progress_text = format!(
+                    "DHT found {peers} peer {}. Waiting for a verified file list.",
+                    if peers == 1 { "address" } else { "addresses" }
+                );
+                &progress_text
+            } else if refreshes > 0 {
+                "No peer addresses from DHT yet. Retrying with fresh DHT contacts."
+            } else if replies > 0 {
+                progress_text = format!(
+                    "{replies} DHT {} for this magnet. No peer addresses yet.",
+                    if replies == 1 { "reply" } else { "replies" }
+                );
+                &progress_text
+            } else if trackers == 0 && direct == 0 && nodes.is_none() {
                 "DHT is off. Only local peers can respond. Enable DHT in Network settings and restart Flow for internet discovery."
             } else if matches!(nodes, Some((0, _))) && elapsed >= 10 && trackers == 0 {
                 "No DHT nodes have responded. Check UDP connectivity or try a tracker for a public torrent."
