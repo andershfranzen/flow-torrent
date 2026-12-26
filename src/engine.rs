@@ -658,6 +658,230 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bulk_pause_checkpoints_and_restores_the_successful_prefix() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("payload");
+        fs::create_dir(&folder)?;
+        let db = root.path().join("session");
+        let json = db.join("session.json");
+        let session = || {
+            Session::new_with_opts(
+                folder.clone(),
+                SessionOptions {
+                    dht: None,
+                    disable_local_service_discovery: true,
+                    disable_trackers: true,
+                    persistence: Some(SessionPersistenceConfig::Json {
+                        folder: Some(db.clone()),
+                    }),
+                    fastresume: true,
+                    ..Default::default()
+                },
+            )
+        };
+        let client = session().await?;
+        client.set_paused_many(&[], true).await?;
+        assert!(!json.exists());
+        let mut handles = Vec::new();
+        for i in 0..36 {
+            let path = folder.join(format!("job-{i}"));
+            fs::write(&path, [i; 8])?;
+            let file = root.path().join(format!("{i}.torrent"));
+            create(path, file.clone(), vec![]).await?;
+            let meta = inspect(client.clone(), file.display().to_string()).await?;
+            let h = add(
+                client.clone(),
+                Arc::new(meta),
+                folder.clone(),
+                vec![0],
+                i % 2 == 0,
+                true,
+            )
+            .await?;
+            h.wait_until_initialized().await?;
+            handles.push(h);
+        }
+
+        client.set_paused_many(&handles, true).await?;
+        assert!(handles.iter().all(|h| h.is_paused()));
+        fs::File::open(&json)?.set_modified(std::time::UNIX_EPOCH)?;
+        client.set_paused_many(&handles, true).await?;
+        assert_eq!(fs::metadata(&json)?.modified()?, std::time::UNIX_EPOCH);
+
+        // A persistence failure is still best-effort. The previous checkpoint
+        // stays readable, and subsequent updates must be able to flush again.
+        let tmp = db.join("session.json.tmp");
+        let before = fs::read(&json)?;
+        fs::create_dir(&tmp)?;
+        client.set_paused_many(&handles, false).await?;
+        assert!(handles.iter().all(|h| h.live().is_some()));
+        assert_eq!(fs::read(&json)?, before);
+        fs::remove_dir(&tmp)?;
+        let selected = HashSet::from([0]);
+        tokio::try_join!(
+            client.set_paused_many(&handles, true),
+            client.update_only_files(&handles[0], &selected),
+        )?;
+
+        // A deletion after the snapshot leaves a handle that cannot restart.
+        // The second checkpoint must save jobs 32 and 33 before returning.
+        let removed = &handles[34];
+        client.delete(removed.id().into(), false).await?;
+        let err = client.set_paused_many(&handles, false).await.unwrap_err();
+        let single = client.unpause(removed).await.unwrap_err();
+        assert_eq!(err.to_string(), single.to_string());
+        assert!(handles[..34].iter().all(|h| h.live().is_some()));
+        assert!(handles[35].is_paused());
+        client.stop().await;
+        drop(client);
+
+        let client = session().await?;
+        assert_eq!(jobs(&client).len(), 35);
+        for (i, old) in handles.iter().enumerate() {
+            let h = client.get(old.id().into());
+            if i == 34 {
+                assert!(h.is_none());
+                continue;
+            }
+            let h = h.context("lost job")?;
+            h.wait_until_initialized().await?;
+            assert_eq!(h.is_paused(), i == 35);
+            if i == 0 {
+                assert_eq!(h.only_files(), Some(vec![0]));
+            }
+            assert!(h.stats().finished);
+            assert_eq!(h.stats().file_progress, [8]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn json_restore_reuses_only_matching_torrent_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("payload");
+        fs::create_dir(&folder)?;
+        let db = root.path().join("session");
+        let session = || {
+            Session::new_with_opts(
+                folder.clone(),
+                SessionOptions {
+                    dht: None,
+                    disable_local_service_discovery: true,
+                    disable_trackers: true,
+                    persistence: Some(SessionPersistenceConfig::Json {
+                        folder: Some(db.clone()),
+                    }),
+                    fastresume: true,
+                    ..Default::default()
+                },
+            )
+        };
+        let client = session().await?;
+        let seed = async |name: &str| -> Result<_> {
+            let path = folder.join(name);
+            fs::write(&path, name)?;
+            let file = root.path().join(format!("{name}.torrent"));
+            create(path, file.clone(), vec![]).await?;
+            let meta = inspect(client.clone(), file.display().to_string()).await?;
+            let cache = db.join(format!("{}.torrent", meta.info_hash.as_string()));
+            let h = add(
+                client.clone(),
+                Arc::new(meta),
+                folder.clone(),
+                vec![0],
+                name != "live",
+                true,
+            )
+            .await?;
+            h.wait_until_initialized().await?;
+            assert_eq!(fs::read(&cache)?, fs::read(file)?);
+            Ok((h.id(), h.info_hash(), cache))
+        };
+        let paused = seed("paused").await?;
+        let live = seed("live").await?;
+        let (invalid_id, _, invalid) = seed("invalid").await?;
+        let (mismatch_id, _, mismatch) = seed("mismatch").await?;
+        let (missing_id, _, missing) = seed("missing").await?;
+        client.stop().await;
+        drop(client);
+
+        fs::remove_file(&missing)?;
+        fs::write(&invalid, b"invalid")?;
+        let other = root.path().join("other");
+        fs::write(&other, "wrong torrent")?;
+        fs::remove_file(&mismatch)?;
+        create(other, mismatch.clone(), vec![]).await?;
+
+        // Even a byte-identical rewrite would change these timestamps.
+        let json = db.join("session.json");
+        let before = fs::read(&json)?;
+        let files = [&json, &paused.2, &live.2, &invalid, &mismatch];
+        for file in files {
+            fs::File::open(file)?.set_modified(std::time::UNIX_EPOCH)?;
+        }
+        let client = session().await?;
+        assert_eq!(jobs(&client).len(), 2);
+        for (id, hash, _) in [&paused, &live] {
+            let h = client.get((*id).into()).context("missing restored job")?;
+            h.wait_until_initialized().await?;
+            assert_eq!(h.info_hash(), *hash);
+            assert_eq!(h.is_paused(), *id == paused.0);
+            assert!(h.stats().finished);
+        }
+        assert!(!folder.join("other").exists());
+        assert_eq!(fs::read(&json)?, before);
+        for file in files {
+            assert_eq!(fs::metadata(file)?.modified()?, std::time::UNIX_EPOCH);
+        }
+
+        // With no peers available, re-adding the original file should repair
+        // the saved entry, even when its cache held a different torrent.
+        assert!(!missing.exists());
+        let repairs = [
+            ("invalid", invalid_id, &invalid),
+            ("mismatch", mismatch_id, &mismatch),
+            ("missing", missing_id, &missing),
+        ];
+        for (name, id, cache) in repairs {
+            let file = root.path().join(format!("{name}.torrent"));
+            let meta = inspect(client.clone(), file.display().to_string()).await?;
+            let h = add(
+                client.clone(),
+                Arc::new(meta),
+                folder.clone(),
+                vec![0],
+                true,
+                true,
+            )
+            .await?;
+            h.wait_until_initialized().await?;
+            assert_eq!(h.id(), id);
+            assert_eq!(fs::read(cache)?, fs::read(file)?);
+        }
+
+        client.delete(paused.0.into(), false).await?;
+        assert!(!paused.2.exists());
+        let h = client.get(live.0.into()).unwrap();
+        client.pause(&h).await?;
+        client.stop().await;
+        drop(h);
+        drop(client);
+        let client = session().await?;
+        for (_, id, cache) in repairs {
+            let h = client.get(id.into()).context("missing repaired job")?;
+            h.wait_until_initialized().await?;
+            assert!(h.is_paused() && h.stats().finished);
+            client.delete(id.into(), false).await?;
+            assert!(!cache.exists());
+        }
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(json)?)?;
+        assert_eq!(saved["torrents"].as_object().unwrap().len(), 1);
+        assert_eq!(jobs(&client).len(), 1);
+        assert!(client.get(live.0.into()).unwrap().is_paused());
+        Ok(())
+    }
+
     #[test]
     fn schedule_crosses_midnight() {
         let c = Config {
@@ -673,20 +897,40 @@ mod tests {
             assert!(c.limits_at(h).download_bps.is_none());
         }
     }
+
+    enum Lookup {
+        Deep,
+        EmptyBootstrap,
+        Disconnect,
+        CancelRetry,
+    }
+
     // Each loopback DHT node knows only the next one. Only the last
     // get_peers response contains a seeder, beyond the old four-hop limit.
     #[tokio::test]
     async fn trackerless_magnet_follows_deep_referrals() -> Result<()> {
-        resolve_chain(false).await
+        resolve_chain(Lookup::Deep).await
     }
 
     #[tokio::test]
     async fn trackerless_magnet_recovers_without_cached_contacts() -> Result<()> {
-        resolve_chain(true).await
+        resolve_chain(Lookup::EmptyBootstrap).await
     }
 
-    async fn resolve_chain(empty_bootstrap: bool) -> Result<()> {
+    #[tokio::test]
+    async fn trackerless_magnet_retries_a_rediscovered_disconnected_peer() -> Result<()> {
+        resolve_chain(Lookup::Disconnect).await
+    }
+
+    #[tokio::test]
+    async fn metadata_retry_skips_invalid_peers_and_stops_on_cancel() -> Result<()> {
+        resolve_chain(Lookup::CancelRetry).await
+    }
+
+    async fn resolve_chain(case: Lookup) -> Result<()> {
         use tokio::net::UdpSocket;
+        let empty_bootstrap = matches!(case, Lookup::EmptyBootstrap);
+        let disconnect = matches!(case, Lookup::Disconnect);
         let root = tempfile::tempdir()?;
         let path = root.path().join("sample.bin");
         fs::write(&path, vec![42; 65536])?;
@@ -726,10 +970,38 @@ mod tests {
         )
         .await?;
         job.wait_until_initialized().await?;
-        let port = seed.listen_addr().unwrap().port();
-        let mut next = None;
         let mut servers = tokio::task::JoinSet::new();
+        let seeder = seed.listen_addr().unwrap();
+        let peer = if disconnect {
+            // Close the first handshake. Only a second connection to the
+            // same advertised address can reach the real seeder.
+            let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = proxy.local_addr()?;
+            servers.spawn(async move {
+                drop(proxy.accept().await?);
+                let (mut client, _) = proxy.accept().await?;
+                let mut backend = tokio::net::TcpStream::connect(seeder).await?;
+                tokio::io::copy_bidirectional(&mut client, &mut backend).await?;
+                Ok::<_, anyhow::Error>(())
+            });
+            addr
+        } else {
+            seeder
+        };
+        let mut listeners = Vec::new();
+        let mut ports = vec![peer.port()];
+        if matches!(case, Lookup::CancelRetry) {
+            ports.clear();
+            for _ in 0..3 {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                ports.push(listener.local_addr()?.port());
+                listeners.push(listener);
+            }
+        }
+        let repeat = disconnect || !listeners.is_empty();
+        let mut next = None;
         for (index, socket) in sockets.into_iter().enumerate().rev() {
+            let ports = ports.clone();
             let referral = next;
             next = Some(socket.local_addr()?.port().to_be_bytes());
             servers.spawn(async move {
@@ -753,16 +1025,19 @@ mod tests {
                         reply.extend([127, 0, 0, 1]);
                         reply.extend(next_port);
                     } else if packet.windows(9).any(|w| w == b"get_peers") {
-                        reply.extend(b"6:valuesl6:");
-                        reply.extend([127, 0, 0, 1]);
-                        reply.extend(port.to_be_bytes());
+                        reply.extend(b"6:valuesl");
+                        for port in &ports {
+                            reply.extend(b"6:");
+                            reply.extend([127, 0, 0, 1]);
+                            reply.extend(port.to_be_bytes());
+                        }
                         reply.push(b'e');
                     }
                     reply.extend(b"e1:t2:");
                     reply.extend(&packet[t + 5..t + 7]);
                     reply.extend(b"1:y1:re");
                     socket.send_to(&reply, from).await?;
-                    if referral.is_none() {
+                    if referral.is_none() && !repeat {
                         return Ok::<_, anyhow::Error>(());
                     }
                 }
@@ -778,6 +1053,45 @@ mod tests {
         )
         .await?;
         let progress = client.get_dht().unwrap().watch_lookup(job.info_hash());
+        if let [invalid, first, second] = listeners.as_slice() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            // Advertise the malformed peer first on both rounds. Only the two
+            // clean disconnects qualify, and they share a single retry.
+            let peers = async {
+                let mut hello = [0; 68];
+                let (mut bad, _) = invalid.accept().await?;
+                bad.read_exact(&mut hello).await?;
+                bad.write_all(&[0; 68]).await?;
+                drop(bad);
+                for listener in [first, second] {
+                    let (mut stream, _) = listener.accept().await?;
+                    stream.read_exact(&mut hello).await?;
+                }
+                let (mut retry, _) = tokio::select! {
+                    r = first.accept() => r?,
+                    r = second.accept() => r?,
+                    _ = invalid.accept() => bail!("retried malformed handshake"),
+                };
+                retry.read_exact(&mut hello).await?;
+                Ok::<_, anyhow::Error>(retry)
+            };
+            let mut retry = tokio::select! {
+                _ = inspect(client.clone(), magnet(&job)) => bail!("unexpected lookup result"),
+                result = tokio::time::timeout(Duration::from_secs(18), peers) => result??,
+            };
+            // Dropping inspect must close the in-flight retry without stopping the session.
+            let eof = tokio::time::timeout(Duration::from_secs(1), retry.read_u8()).await?;
+            assert_eq!(eof.unwrap_err().kind(), ErrorKind::UnexpectedEof);
+            for listener in listeners {
+                assert_eq!(
+                    listener.into_std()?.accept().unwrap_err().kind(),
+                    ErrorKind::WouldBlock
+                );
+            }
+            client.stop().await;
+            seed.stop().await;
+            return Ok(());
+        }
         let resolved = tokio::time::timeout(
             Duration::from_secs(18),
             inspect(client.clone(), magnet(&job)),
@@ -788,7 +1102,7 @@ mod tests {
         assert_eq!(peers, 1);
         assert_eq!(refreshes, usize::from(empty_bootstrap));
         assert_eq!(resolved.info_hash, job.info_hash());
-        assert!(resolved.seen_peers.contains(&seed.listen_addr().unwrap()));
+        assert_eq!(resolved.seen_peers, vec![peer]);
         client.stop().await;
         seed.stop().await;
         Ok(())
@@ -859,11 +1173,12 @@ mod tests {
         // downloader, either for metadata exchange or for the file transfer.
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let tracker = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = tracker.local_addr()?;
         let mut link = url::Url::parse(&magnet(&seed_job))?;
         link.query_pairs_mut()
-            .append_pair("tr", &format!("http://{}/announce", tracker.local_addr()?));
+            .append_pair("tr", &format!("http://{addr}/announce"));
         let peer = seed.listen_addr().unwrap();
-        let server = tokio::spawn(async move {
+        let serve = |tracker: tokio::net::TcpListener| async move {
             let (mut stream, _) = tracker.accept().await?;
             let mut request = [0; 4096];
             let len = stream.read(&mut request).await?;
@@ -879,13 +1194,11 @@ mod tests {
             stream.write_all(headers.as_bytes()).await?;
             stream.write_all(&body).await?;
             Ok::<_, anyhow::Error>(())
-        });
-        let resolved = tokio::time::timeout(
-            Duration::from_secs(8),
-            inspect(client.clone(), link.to_string()),
-        )
+        };
+        let (_, resolved) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::try_join!(serve(tracker), inspect(client.clone(), link.to_string()))
+        })
         .await??;
-        server.await??;
         assert_eq!(resolved.info_hash, seed_job.info_hash());
         assert!(resolved.seen_peers.contains(&peer));
         let info = Arc::new(resolved);
@@ -914,7 +1227,24 @@ mod tests {
         client.stop().await;
         drop(h);
         drop(client);
-        let client = session(dest.clone(), true).await?;
+        let cache = root
+            .path()
+            .join("session")
+            .join(format!("{}.torrent", seed_job.info_hash().as_string()));
+        let client = if matches!(seed_mode, ListenerMode::TcpOnly) {
+            // Recover a missing cache via the local tracker and persist the resolved bytes.
+            fs::remove_file(&cache)?;
+            let tracker = tokio::net::TcpListener::bind(addr).await?;
+            let (_, client) = tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::try_join!(serve(tracker), session(dest.clone(), true))
+            })
+            .await??;
+            let meta = inspect(client.clone(), cache.display().to_string()).await?;
+            assert_eq!(meta.info_hash, seed_job.info_hash());
+            client
+        } else {
+            session(dest.clone(), true).await?
+        };
         let restored = jobs(&client).pop().context("missing persisted torrent")?;
         restored.wait_until_initialized().await?;
         assert!(restored.is_paused() && restored.stats().finished);

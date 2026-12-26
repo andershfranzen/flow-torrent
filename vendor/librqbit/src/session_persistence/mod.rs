@@ -70,6 +70,9 @@ impl SerializedTorrent {
 #[async_trait]
 pub trait SessionPersistenceStore: core::fmt::Debug + Send + Sync + BitVFactory {
     async fn next_id(&self) -> anyhow::Result<TorrentId>;
+    async fn id_for_add(&self, _info_hash: Id20) -> anyhow::Result<TorrentId> {
+        self.next_id().await
+    }
     async fn store(&self, id: TorrentId, torrent: &ManagedTorrentHandle) -> anyhow::Result<()>;
     async fn delete(&self, id: TorrentId) -> anyhow::Result<()>;
     async fn get(&self, id: TorrentId) -> anyhow::Result<SerializedTorrent>;
@@ -78,6 +81,14 @@ pub trait SessionPersistenceStore: core::fmt::Debug + Send + Sync + BitVFactory 
         id: TorrentId,
         torrent: &ManagedTorrentHandle,
     ) -> anyhow::Result<()>;
+    async fn update_paused_batch(&self, torrents: &[ManagedTorrentHandle]) -> anyhow::Result<()> {
+        for torrent in torrents {
+            if let Err(e) = self.update_metadata(torrent.id(), torrent).await {
+                tracing::warn!(storage=?self, error=?e, "error updating metadata");
+            }
+        }
+        Ok(())
+    }
     async fn stream_all(
         &self,
     ) -> anyhow::Result<BoxStream<'_, anyhow::Result<(TorrentId, SerializedTorrent)>>>;

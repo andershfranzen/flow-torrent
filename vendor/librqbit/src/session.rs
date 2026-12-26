@@ -868,6 +868,10 @@ impl Session {
             if let Some(persistence) = session.persistence.as_ref() {
                 info!("will use {persistence:?} for session persistence");
 
+                let restoring_json = matches!(
+                    opts.persistence,
+                    Some(SessionPersistenceConfig::Json { .. })
+                );
                 let mut ps = persistence.stream_all().await?;
                 let mut added_all = false;
                 let mut futs = FuturesUnordered::new();
@@ -887,10 +891,15 @@ impl Session {
                             match st {
                                 Some(st) => {
                                     let (id, st) = st?;
-                                    let span = add_torrent_span(st.info_hash());
+                                    let hash = *st.info_hash();
+                                    let span = add_torrent_span(&hash);
                                     let (add_torrent, mut opts) = st.into_add_torrent()?;
                                     opts.preferred_id = Some(id);
-                                    let fut = session.add_torrent(add_torrent, Some(opts));
+                                    // A missing .torrent becomes a magnet. Store its recovered bytes.
+                                    let cached_hash = (restoring_json
+                                        && matches!(add_torrent, AddTorrent::TorrentFileBytes(_)))
+                                        .then_some(hash);
+                                    let fut = session.add_torrent_with_json_cache(add_torrent, opts, cached_hash);
                                     let fut = fut.instrument(span);
                                     futs.push(fut);
                                 },
@@ -1100,8 +1109,16 @@ impl Session {
         add: AddTorrent<'a>,
         opts: Option<AddTorrentOptions>,
     ) -> BoxFuture<'a, anyhow::Result<AddTorrentResponse>> {
+        self.add_torrent_with_json_cache(add, opts.unwrap_or_default(), None)
+    }
+
+    fn add_torrent_with_json_cache<'a>(
+        self: &'a Arc<Self>,
+        add: AddTorrent<'a>,
+        mut opts: AddTorrentOptions,
+        cached_hash: Option<Id20>,
+    ) -> BoxFuture<'a, anyhow::Result<AddTorrentResponse>> {
         async move {
-            let mut opts = opts.unwrap_or_default();
             let add_res = match add {
                 AddTorrent::Url(magnet)
                     if magnet.starts_with("magnet:") || is_bare_info_hash(&magnet) =>
@@ -1179,7 +1196,17 @@ impl Session {
                 }
             };
 
-            self.add_torrent_internal(add_res, opts).await
+            if let Some(expected) = cached_hash
+                && expected != add_res.info_hash
+            {
+                bail!(
+                    "cached torrent for {expected:?} has info hash {:?}",
+                    add_res.info_hash
+                );
+            }
+            // Custom storage must still pass the persistence backend's checks.
+            let store = cached_hash.is_none() || self.default_storage_factory.is_some();
+            self.add_torrent_internal(add_res, opts, store).await
         }
         .instrument(debug_span!(parent: self.rs(), "add_torrent"))
         .boxed()
@@ -1232,6 +1259,7 @@ impl Session {
         self: &Arc<Self>,
         add_res: InternalAddResult,
         mut opts: AddTorrentOptions,
+        store: bool,
     ) -> anyhow::Result<AddTorrentResponse> {
         let InternalAddResult {
             info_hash,
@@ -1328,7 +1356,7 @@ impl Session {
         let id = if let Some(id) = opts.preferred_id {
             id
         } else if let Some(p) = self.persistence.as_ref() {
-            p.next_id().await?
+            p.id_for_add(info_hash).await?
         } else {
             self.next_id
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1401,7 +1429,8 @@ impl Session {
             (handle, metadata)
         };
 
-        if let Some(p) = self.persistence.as_ref()
+        if store
+            && let Some(p) = self.persistence.as_ref()
             && let Err(e) = p.store(id, &managed_torrent).await
         {
             self.db.write().torrents.remove(&id);
@@ -1621,10 +1650,48 @@ impl Session {
         Ok(())
     }
 
-    pub async fn unpause(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
+    fn resume_torrent(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
         let peer_rx = self.make_peer_rx_managed_torrent(handle, true);
-        handle.start(peer_rx, false)?;
+        handle.start(peer_rx, false)
+    }
+
+    pub async fn unpause(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
+        self.resume_torrent(handle)?;
         self.try_update_persistence_metadata(handle).await;
+        Ok(())
+    }
+
+    /// Apply an explicit bulk command in order. Checkpoint each small group
+    /// so cancellation can interrupt at most one group of successful changes.
+    pub async fn set_paused_many(
+        self: &Arc<Self>,
+        handles: &[ManagedTorrentHandle],
+        paused: bool,
+    ) -> anyhow::Result<()> {
+        const CHECKPOINT: usize = 32;
+        let mut changed = Vec::with_capacity(CHECKPOINT);
+        for group in handles.chunks(CHECKPOINT) {
+            changed.clear();
+            let result = group.iter().try_for_each(|handle| {
+                if handle.is_paused() != paused {
+                    if paused {
+                        handle.pause()?;
+                    } else {
+                        self.resume_torrent(handle)?;
+                    }
+                    changed.push(handle.clone());
+                }
+                Ok::<_, anyhow::Error>(())
+            });
+            // Persist the successful prefix even if a later transition failed.
+            if !changed.is_empty()
+                && let Some(p) = &self.persistence
+                && let Err(e) = p.update_paused_batch(&changed).await
+            {
+                warn!(storage=?p, error=?e, "error updating metadata");
+            }
+            result?;
+        }
         Ok(())
     }
 

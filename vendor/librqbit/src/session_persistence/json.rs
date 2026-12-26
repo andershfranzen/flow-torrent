@@ -104,6 +104,9 @@ impl JsonSessionPersistenceStore {
         tmp.write_all(&buf)
             .await
             .with_context(|| format!("error writing {tmp_filename:?}"))?;
+        tmp.flush()
+            .await
+            .context("error flushing persistence file")?;
         trace!(?tmp_filename, "wrote to temp file");
 
         tokio::fs::rename(&tmp_filename, &self.db_filename)
@@ -121,6 +124,16 @@ impl JsonSessionPersistenceStore {
         self.output_folder.join(format!("{info_hash:?}.bitv"))
     }
 
+    // A queued update must not resurrect a removed job or change its replacement.
+    fn still_managed(torrent: &ManagedTorrentHandle) -> bool {
+        torrent
+            .shared
+            .session
+            .upgrade()
+            .and_then(|session| session.get(torrent.id().into()))
+            .is_some_and(|current| std::sync::Arc::ptr_eq(&current, torrent))
+    }
+
     async fn update_db(
         &self,
         id: TorrentId,
@@ -134,21 +147,6 @@ impl JsonSessionPersistenceStore {
         {
             bail!("storages other than FilesystemStorageFactory are not supported");
         }
-
-        let st = SerializedTorrent {
-            trackers: torrent
-                .shared()
-                .trackers
-                .iter()
-                .map(|u| u.to_string())
-                .collect(),
-            info_hash: torrent.info_hash(),
-            // we don't serialize this here, but to a file instead.
-            torrent_bytes: Default::default(),
-            only_files: torrent.only_files().clone(),
-            is_paused: torrent.is_paused(),
-            output_folder: torrent.shared().options.output_folder.clone(),
-        };
 
         let torrent_bytes = torrent
             .metadata
@@ -177,7 +175,28 @@ impl JsonSessionPersistenceStore {
             }
         }
 
-        self.db_content.write().await.torrents.insert(id, st);
+        // Take the snapshot after waiting for any concurrent checkpoint.
+        let mut db = self.db_content.write().await;
+        if !write_torrent_file && !Self::still_managed(torrent) {
+            return Ok(());
+        }
+        let st = SerializedTorrent {
+            trackers: torrent
+                .shared()
+                .trackers
+                .iter()
+                .map(|u| u.to_string())
+                .collect(),
+            info_hash: torrent.info_hash(),
+            // we don't serialize this here, but to a file instead.
+            torrent_bytes: Default::default(),
+            only_files: torrent.only_files(),
+            is_paused: torrent.is_paused(),
+            output_folder: torrent.shared().options.output_folder.clone(),
+        };
+
+        db.torrents.insert(id, st);
+        drop(db);
         self.flush().await?;
 
         Ok(())
@@ -241,6 +260,22 @@ impl BitVFactory for JsonSessionPersistenceStore {
 
 #[async_trait]
 impl SessionPersistenceStore for JsonSessionPersistenceStore {
+    async fn id_for_add(&self, info_hash: Id20) -> anyhow::Result<TorrentId> {
+        // A failed restore leaves its row in session.json. Re-adding valid
+        // metadata must replace that row, or both IDs will share one cache.
+        let existing = self
+            .db_content
+            .read()
+            .await
+            .torrents
+            .iter()
+            .find_map(|(&id, entry)| (entry.info_hash == info_hash).then_some(id));
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        self.next_id().await
+    }
+
     async fn next_id(&self) -> anyhow::Result<TorrentId> {
         Ok(self
             .db_content
@@ -323,6 +358,21 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
 
     async fn store(&self, id: TorrentId, torrent: &ManagedTorrentHandle) -> anyhow::Result<()> {
         self.update_db(id, torrent, true).await
+    }
+
+    async fn update_paused_batch(&self, torrents: &[ManagedTorrentHandle]) -> anyhow::Result<()> {
+        let mut db = self.db_content.write().await;
+        for torrent in torrents {
+            // Merge only the current pause flag, never a delayed copy of the row.
+            if let Some(row) = db.torrents.get_mut(&torrent.id())
+                && row.info_hash == torrent.info_hash()
+                && Self::still_managed(torrent)
+            {
+                row.is_paused = torrent.is_paused();
+            }
+        }
+        drop(db);
+        self.flush().await
     }
 
     async fn update_metadata(
