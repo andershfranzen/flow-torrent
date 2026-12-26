@@ -458,10 +458,41 @@ pub fn page(stack: &gtk::Stack, name: &str) -> Panel {
     v
 }
 
+// Changing tooltip-text on a mapped widget makes GTK pick under the pointer
+// again. Serve the current icon label on demand, including for keyboard queries.
+pub struct IconLabel(Rc<Cell<&'static str>>);
+
+impl IconLabel {
+    pub fn new(widget: &impl IsA<gtk::Widget>) -> Self {
+        let text = Rc::new(Cell::new(""));
+        let tip = text.clone();
+        widget.set_has_tooltip(true);
+        widget.connect_query_tooltip(move |_, _, _, _, tooltip| {
+            tooltip.set_text(Some(tip.get()));
+            true
+        });
+        Self(text)
+    }
+
+    pub fn update(&self, widget: &impl IsA<gtk::Widget>, text: &'static str) -> bool {
+        if self.0.replace(text) == text {
+            return false;
+        }
+        // Icon-only buttons normally get their accessible name from tooltip-text.
+        widget
+            .as_ref()
+            .update_property(&[gtk::accessible::Property::Label(text)]);
+        if widget.state_flags().contains(gtk::StateFlags::PRELIGHT) {
+            widget.trigger_tooltip_query();
+        }
+        true
+    }
+}
+
 /// Shared stroke geometry keeps direction and state legible with any system icon theme.
 pub struct StatusIcon {
     pub widget: DrawingArea,
-    state: Rc<Cell<&'static str>>,
+    state: IconLabel,
 }
 impl StatusIcon {
     pub fn new() -> Self {
@@ -471,8 +502,8 @@ impl StatusIcon {
             .valign(gtk::Align::Center)
             .build();
         widget.add_css_class("badge");
-        let state = Rc::new(Cell::new(""));
-        let mode = state.clone();
+        let state = IconLabel::new(&widget);
+        let mode = state.0.clone();
         widget.set_draw_func(move |w, c, width, height| {
             c.translate(width as f64 / 2., height as f64 / 2.);
             let color = w.color();
@@ -523,7 +554,7 @@ impl StatusIcon {
         Self { widget, state }
     }
     pub fn update(&self, s: &'static str) {
-        if self.state.replace(s) == s {
+        if !self.state.update(&self.widget, s) {
             return;
         }
         self.widget.set_css_classes(&[
@@ -535,7 +566,6 @@ impl StatusIcon {
                 _ => "download",
             },
         ]);
-        self.widget.set_tooltip_text(Some(s));
         self.widget.queue_draw();
         fade(&self.widget)
     }

@@ -23,6 +23,7 @@ pub(super) struct Row {
     speed: Label,
     time: Label,
     pub(super) toggle: Button,
+    toggle_label: IconLabel,
     badge: StatusIcon,
 }
 impl Row {
@@ -113,15 +114,14 @@ impl Row {
         base.add_controller(click);
         let app = Rc::downgrade(a);
         let job = h.clone();
-        let toggle = icon(
-            "media-playback-pause-symbolic",
-            "Pause or resume",
-            move || {
-                if let Some(app) = app.upgrade() {
-                    app.toggle(job.clone());
-                }
-            },
-        );
+        let toggle = Button::from_icon_name("media-playback-pause-symbolic");
+        toggle.add_css_class("flat");
+        let toggle_label = IconLabel::new(&toggle);
+        toggle.connect_clicked(move |_| {
+            if let Some(app) = app.upgrade() {
+                app.toggle(job.clone());
+            }
+        });
         actions.append(&toggle);
         let menu = transfer_menu(a, h);
         let right_click = gtk::GestureClick::new();
@@ -152,6 +152,7 @@ impl Row {
             speed,
             time,
             toggle,
+            toggle_label,
             badge,
         };
         row.adapt(a.win.width());
@@ -240,7 +241,7 @@ impl Row {
             ("media-playback-pause-symbolic", "Pause")
         };
         self.toggle.set_icon_name(icon);
-        self.toggle.set_tooltip_text(Some(tip));
+        self.toggle_label.update(&self.toggle, tip);
         self.rendered = Some(state);
     }
 }
