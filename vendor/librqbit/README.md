@@ -64,3 +64,12 @@ first piece the peer has. This avoids collecting every queued piece while
 holding the torrent write lock. Run the library's
 `test_queue_order_for_all_peer_bitfields` and Flow's `local_swarm` tests
 when updating this patch.
+
+## Flow dashboard stats patch
+
+`ManagedTorrent::stats_without_file_progress` shares the state and selected
+byte calculations with `stats()` but skips copying per-file progress for
+paused and live transfers. The Files dialog still uses `stats()`. Run Flow's
+`selective_download_and_existing_files` and
+`explicit_file_selection_survives_initialization_and_restart` tests when
+updating this patch.

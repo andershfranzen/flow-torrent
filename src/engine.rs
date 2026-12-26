@@ -229,33 +229,9 @@ pub fn jobs(s: &Session) -> Vec<Job> {
     s.with_torrents(|it| it.map(|(_, h)| h.clone()).collect())
 }
 
-/// Dashboard snapshot without per-file progress. librqbit's full stats copy
-/// the progress vector under a lock, even when only the totals are needed.
+/// Dashboard snapshot without copying per-file progress under the torrent lock.
 pub fn summary_stats(h: &ManagedTorrent) -> TorrentStats {
-    let live = h.with_state(|state| {
-        let ManagedTorrentState::Live(live) = state else {
-            return None;
-        };
-        let progress = live.get_hns()?;
-        Some(TorrentStats {
-            state: TorrentStatsState::Live,
-            file_progress: Vec::new(),
-            error: None,
-            progress_bytes: progress.progress(),
-            uploaded_bytes: live.get_uploaded_bytes(),
-            total_bytes: progress.total(),
-            finished: progress.finished(),
-            live: Some(live.as_ref().into()),
-        })
-    });
-    live.unwrap_or_else(|| {
-        // Paused torrents expose their selected totals only via stats().
-        // Release the state read lock before asking for the full snapshot.
-        TorrentStats {
-            file_progress: Vec::new(),
-            ..h.stats()
-        }
-    })
+    h.stats_without_file_progress()
 }
 pub fn is_magnet(s: &str) -> bool {
     s.starts_with("magnet:") || (s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -614,6 +590,7 @@ mod tests {
         let h = add(client.clone(), r, source.clone(), vec![0], true, true).await?;
         h.wait_until_initialized().await?;
         assert_eq!(h.only_files(), Some(vec![0]));
+        assert_summary_matches(&h);
         client
             .update_only_files(&h, &[1].into_iter().collect())
             .await?;
@@ -621,6 +598,9 @@ mod tests {
         assert_summary_matches(&h);
         client.unpause(&h).await?;
         assert!(h.live().is_some());
+        assert_summary_matches(&h);
+        client.pause(&h).await?;
+        assert!(h.is_paused());
         assert_summary_matches(&h);
         let single = dir.path().join("single.torrent");
         create(source.join("one.bin"), single.clone(), vec![]).await?;
@@ -642,6 +622,11 @@ mod tests {
         let full = h.stats();
         let summary = summary_stats(h);
         assert!(!full.file_progress.is_empty());
+        assert_eq!(
+            serde_json::to_value(summary.state).unwrap(),
+            serde_json::to_value(full.state).unwrap()
+        );
+        assert_eq!(summary.error, full.error);
         assert!(summary.file_progress.is_empty());
         assert_eq!(summary.live.is_some(), full.live.is_some());
         assert_eq!(summary.progress_bytes, full.progress_bytes);
@@ -982,6 +967,7 @@ mod tests {
                 assert_eq!(job.only_files().as_ref(), Some(&ids));
                 // Files 2 and 3 share a piece. Only file 3 should be extended.
                 assert_eq!(job.stats().total_bytes, selected_bytes);
+                assert_summary_matches(job);
                 let metadata = job.metadata.load();
                 for (i, file) in metadata.as_ref().unwrap().file_infos.iter().enumerate() {
                     let path = job.output_folder().join(&file.relative_filename);
