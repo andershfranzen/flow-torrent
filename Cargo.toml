@@ -1,9 +1,9 @@
 [package]
 name = "flow"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
-description = "Native GTK4 BitTorrent client for Linux"
+description = "Native GTK4 BitTorrent client for Linux, macOS and Windows"
 
 [dependencies]
 anyhow = "1"
@@ -15,6 +15,9 @@ serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 url = "2"
+
+[target.'cfg(windows)'.dependencies]
+same-file = "1"
 
 [profile.dev]
 debug = 0

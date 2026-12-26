@@ -690,12 +690,13 @@ dependencies = [
 
 [[package]]
 name = "flow"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "directories",
  "gtk4",
  "librqbit",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",

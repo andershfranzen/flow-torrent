@@ -7,7 +7,6 @@ use std::{
     fs,
     io::{BufWriter, ErrorKind, Write},
     num::NonZeroU32,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -347,10 +346,28 @@ pub fn default_destination(mut folder: PathBuf, meta: &ListOnlyResponse) -> Path
     folder
 }
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+#[cfg(windows)]
+type FileIdentity = same_file::Handle;
+
+#[cfg(unix)]
+fn file_identity(_: &Path, m: &fs::Metadata) -> std::io::Result<FileIdentity> {
+    Ok((m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path, _: &fs::Metadata) -> std::io::Result<FileIdentity> {
+    same_file::Handle::from_path(path)
+}
+
 #[derive(Default)]
 struct DestinationPaths {
     paths: HashSet<PathBuf>,
-    reused: HashSet<(u64, u64)>,
+    reused: HashSet<FileIdentity>,
     names: HashSet<OsString>,
     hard_links: bool,
 }
@@ -362,10 +379,10 @@ impl DestinationPaths {
         if !self.hard_links && !file.file_name().is_some_and(|n| self.names.contains(n)) {
             return false;
         }
-        folder
-            .join(file)
-            .metadata()
-            .is_ok_and(|m| self.reused.contains(&(m.dev(), m.ino())))
+        let path = folder.join(file);
+        path.metadata()
+            .and_then(|m| file_identity(&path, &m))
+            .is_ok_and(|id| self.reused.contains(&id))
     }
 }
 
@@ -400,11 +417,18 @@ fn destination_paths(r: &ListOnlyResponse, folder: &Path, reuse: bool) -> Result
                             p.display()
                         );
                         ensure!(
-                            dest.reused.insert((meta.dev(), meta.ino())),
+                            dest.reused.insert(file_identity(&p, &meta)?),
                             "Duplicate file path"
                         );
                         dest.names.insert(c.as_os_str().to_owned());
-                        dest.hard_links |= meta.nlink() > 1;
+                        #[cfg(unix)]
+                        {
+                            dest.hard_links |= meta.nlink() > 1;
+                        }
+                        #[cfg(windows)]
+                        {
+                            dest.hard_links = true;
+                        }
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -625,6 +649,9 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read(file)?, b"existing data");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(source.join("two.bin"), dest.join("two.bin"))?;
+        #[cfg(unix)]
         std::os::unix::fs::symlink(source.join("two.bin"), dest.join("two.bin"))?;
         let err = prepare_destination(&client, &r, &dest, true, None).unwrap_err();
         assert!(err.to_string().contains("symlink"));
@@ -1080,6 +1107,9 @@ mod tests {
         assert!(!dest.exists());
         // A queued add may find an existing file through a different directory name.
         let alias = root.path().join("alias");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&dest, &alias)?;
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&dest, &alias)?;
         let (one, duplicate, conflict, aliased) = tokio::join!(
             biased;

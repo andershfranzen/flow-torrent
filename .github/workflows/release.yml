@@ -1,0 +1,61 @@
+name: Desktop packages
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Platform to build
+        type: choice
+        options: [all, linux, windows, macos]
+        default: all
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, platform: linux }
+          - { os: macos-15, platform: macos }
+          - { os: windows-2025, platform: windows }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - if: inputs.platform == 'all' || inputs.platform == matrix.platform
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - if: hashFiles('Cargo.toml') != '' && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev librsvg2-common libssl-dev desktop-file-utils xvfb
+      - if: hashFiles('Cargo.toml') != '' && runner.os == 'macOS'
+        run: brew install gtk4 librsvg adwaita-icon-theme dylibbundler
+      - if: hashFiles('Cargo.toml') != '' && runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-librsvg
+            mingw-w64-ucrt-x86_64-adwaita-icon-theme mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-rust mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-nasm make git zip
+      - if: hashFiles('Cargo.toml') != '' && runner.os != 'Windows'
+        run: rustup update stable --no-self-update && rustup default stable
+      - if: hashFiles('Cargo.toml') != ''
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - if: hashFiles('Cargo.toml') != '' && runner.os != 'Windows'
+        run: bash packaging/build.sh ${{ matrix.platform }}
+      - if: hashFiles('Cargo.toml') != '' && runner.os == 'Windows'
+        shell: msys2 {0}
+        run: bash packaging/build.sh windows
+      - if: hashFiles('Cargo.toml') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: flow-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
