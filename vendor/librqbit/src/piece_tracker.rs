@@ -142,17 +142,13 @@ impl PieceTracker {
             }
         }
 
-        // Then check naturally ordered queued pieces
-        // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight)
-        let queued: Vec<_> = self
+        // Stop at the first match without materializing the rest of the queue.
+        let queued = self
             .chunks
             .iter_queued_pieces(req.file_priorities, req.file_infos)
-            .collect();
-
-        for piece in queued {
-            if (req.peer_has_piece)(piece) {
-                return self.reserve_piece(piece, req.peer);
-            }
+            .find(|&piece| (req.peer_has_piece)(piece));
+        if let Some(piece) = queued {
+            return self.reserve_piece(piece, req.peer);
         }
 
         // 3. Try steal with 3x threshold (moderately slow peer)
@@ -410,33 +406,36 @@ mod tests {
     }
 
     #[test]
-    fn test_reserve_filters_by_peer_has_piece() {
-        let chunks = make_test_chunk_tracker(5);
-        let mut tracker = PieceTracker::new(chunks);
-
+    fn test_queue_order_for_all_peer_bitfields() {
         let file_infos = make_test_file_infos(5);
         let file_priorities = make_default_file_priorities(&file_infos);
 
-        // Peer only has piece 2 and later
-        // Note: iter_queued_pieces iterates in order: first, last, middle
-        // So for 0..5: 0, 4, 1, 2, 3
-        // With filter >= 2, we get 4 first (skips 0, takes 4)
-        let result = tracker.acquire_piece(AcquireRequest {
-            peer: peer(1),
-            peer_avg_time: None,
-            priority_pieces: std::iter::empty(),
-            file_priorities: &file_priorities,
-            file_infos: &file_infos,
-            peer_has_piece: |p| p.get() >= 2,
-            can_steal: |_| true,
-        });
+        for mask in 0u32..32 {
+            let mut tracker = PieceTracker::new(make_test_chunk_tracker(5));
+            let mut acquire = |available: u32| {
+                tracker.acquire_piece(AcquireRequest {
+                    peer: peer(1),
+                    peer_avg_time: None,
+                    priority_pieces: std::iter::empty(),
+                    file_priorities: &file_priorities,
+                    file_infos: &file_infos,
+                    peer_has_piece: |p| available & (1 << p.get()) != 0,
+                    can_steal: |_| true,
+                })
+            };
 
-        match result {
-            AcquireResult::Reserved(piece) => {
-                // Got piece 4 (first one peer has in iteration order)
-                assert!(piece.get() >= 2, "Should have gotten a piece >= 2");
+            // First, last, then interior pieces. Skipped pieces must stay queued.
+            for available in [mask, !mask] {
+                for index in [0, 4, 1, 2, 3] {
+                    if available & (1 << index) != 0 {
+                        let AcquireResult::Reserved(piece) = acquire(available) else {
+                            panic!("Expected piece {index} for mask {mask:05b}");
+                        };
+                        assert_eq!(piece.get(), index, "mask {mask:05b}");
+                    }
+                }
+                assert!(matches!(acquire(available), AcquireResult::NoneAvailable));
             }
-            _ => panic!("Expected Reserved, got {:?}", result),
         }
     }
 

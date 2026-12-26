@@ -45,3 +45,11 @@ at least two seconds later. The retry uses the existing connection limit
 and lookup deadline. Run Flow's
 `trackerless_magnet_retries_a_rediscovered_disconnected_peer` test when
 updating this patch.
+
+## Flow piece selection patch
+
+In `src/piece_tracker.rs`, `acquire_piece` stops iterating the queue at the
+first piece the peer has. This avoids collecting every queued piece while
+holding the torrent write lock. Run the library's
+`test_queue_order_for_all_peer_bitfields` and Flow's `local_swarm` tests
+when updating this patch.
