@@ -303,13 +303,7 @@ pub fn default_destination(mut folder: PathBuf, meta: &ListOnlyResponse) -> Path
     folder
 }
 
-fn prepare_destination(
-    s: &Session,
-    r: &ListOnlyResponse,
-    folder: &Path,
-    reuse: bool,
-) -> Result<()> {
-    ensure!(s.get(r.info_hash.into()).is_none(), "Torrent already added");
+fn destination_paths(r: &ListOnlyResponse, folder: &Path, reuse: bool) -> Result<HashSet<PathBuf>> {
     let files = r.info.iter_file_details();
     let mut paths = HashSet::with_capacity(files.size_hint().0);
     for f in files {
@@ -337,6 +331,21 @@ fn prepare_destination(
         }
         ensure!(paths.insert(p), "Duplicate file path");
     }
+    Ok(paths)
+}
+
+fn prepare_destination(
+    s: &Session,
+    r: &ListOnlyResponse,
+    folder: &Path,
+    reuse: bool,
+    checked: Option<HashSet<PathBuf>>,
+) -> Result<()> {
+    ensure!(s.get(r.info_hash.into()).is_none(), "Torrent already added");
+    let paths = match checked {
+        Some(paths) => paths,
+        None => destination_paths(r, folder, reuse)?,
+    };
     for h in jobs(s) {
         let other = h.output_folder();
         if !other.starts_with(folder) && !folder.starts_with(other) {
@@ -365,13 +374,32 @@ pub async fn add(
 ) -> Result<Job> {
     ensure!(folder.is_absolute(), "Choose an absolute destination path");
     ensure!(!files.is_empty(), "Select at least one file");
+    // Probe new top-level files concurrently. librqbit opens them with
+    // create_new. For reuse or nested paths, keep symlink checks after the
+    // wait so they don't go stale while other transfers commit.
+    let checked = if reuse {
+        None
+    } else {
+        let r = r.clone();
+        let folder = folder.clone();
+        tokio::task::spawn_blocking(move || {
+            if r.info
+                .iter_file_details()
+                .any(|f| f.filename.to_pathbuf().components().count() > 1)
+            {
+                return Ok(None);
+            }
+            destination_paths(&r, &folder, false).map(Some)
+        })
+        .await??
+    };
+
     // librqbit 9.1's JSON store chooses max(id) + 1 without reserving it.
-    // Keep destination checks and the persisted add together for this session.
+    // Check session conflicts under the same lock as the persisted add.
     let _guard = s.add_lock.lock().await;
     let session = s.clone();
-    // Thousands of files or a slow mount must not stall Tokio's network workers.
     let (r, folder) = tokio::task::spawn_blocking(move || {
-        prepare_destination(&session, &r, &folder, reuse)?;
+        prepare_destination(&session, &r, &folder, reuse, checked)?;
         Ok::<_, anyhow::Error>((r, folder))
     })
     .await??;
@@ -514,7 +542,7 @@ mod tests {
         );
         assert_eq!(fs::read(file)?, b"existing data");
         std::os::unix::fs::symlink(source.join("two.bin"), dest.join("two.bin"))?;
-        let err = prepare_destination(&client, &r, &dest, true).unwrap_err();
+        let err = prepare_destination(&client, &r, &dest, true, None).unwrap_err();
         assert!(err.to_string().contains("symlink"));
         let h = add(client.clone(), r, source.clone(), vec![0], true, true).await?;
         h.wait_until_initialized().await?;
@@ -530,9 +558,9 @@ mod tests {
         let single = dir.path().join("single.torrent");
         create(source.join("one.bin"), single.clone(), vec![]).await?;
         let single = inspect(client.clone(), single.display().to_string()).await?;
-        let err = prepare_destination(&client, &single, &source, true).unwrap_err();
+        let err = prepare_destination(&client, &single, &source, true, None).unwrap_err();
         assert!(err.to_string().contains("Another transfer"));
-        prepare_destination(&client, &single, &dir.path().join("other"), false)?;
+        prepare_destination(&client, &single, &dir.path().join("other"), false, None)?;
         let link = magnet(&h);
         assert!(link.contains(&h.info_hash().as_string()));
         assert!(link.contains("example.invalid"));
@@ -630,19 +658,27 @@ mod tests {
         let first = make(1).await?;
         let second = make(2).await?;
         let submit = |meta, folder| add(client.clone(), meta, folder, vec![0], true, true);
-        // A cancelled waiter must neither commit nor hold up the next import.
+        // A queued commit must not block read-only validation. Cancelling it
+        // should leave no transfer or destination behind.
         let guard = client.add_lock.lock().await;
-        {
-            let waiting = submit(first.clone(), dest.clone());
-            tokio::pin!(waiting);
-            tokio::select! {
-                biased;
-                _ = &mut waiting => panic!("add bypassed the session lock"),
-                _ = tokio::task::yield_now() => {}
+        let existing = add(
+            client.clone(),
+            first.clone(),
+            root.path().to_owned(),
+            vec![0],
+            true,
+            false,
+        );
+        tokio::select! {
+            biased;
+            _ = submit(first.clone(), dest.clone()) => panic!("add bypassed the session lock"),
+            result = tokio::time::timeout(Duration::from_secs(5), existing) => {
+                assert!(result?.err().unwrap().to_string().contains("already exists"));
             }
         }
         drop(guard);
         assert!(jobs(&client).is_empty());
+        assert!(!dest.exists());
         let (one, duplicate, conflict) = tokio::join!(
             biased;
             submit(first.clone(), dest.clone()),
