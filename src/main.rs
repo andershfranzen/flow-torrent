@@ -262,12 +262,13 @@ impl App {
 fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
     let header = gtk::HeaderBar::new();
     header.set_height_request(56);
-    let logo = gtk::Image::from_paintable(Some(
-        &gdk::Texture::from_bytes(&glib::Bytes::from_static(include_bytes!(
-            "../share/flow.svg"
-        )))
-        .unwrap(),
-    ));
+    // Minimal GTK installations may lack the SVG loader.
+    let texture = gdk::Texture::from_bytes(&glib::Bytes::from_static(include_bytes!(
+        "../share/flow.svg"
+    )))
+    .ok();
+    let has_logo = texture.is_some();
+    let logo = gtk::Image::from_paintable(texture.as_ref());
     logo.set_pixel_size(30);
     header.pack_start(&logo);
     let brand = label("Flow", "brand");
@@ -377,7 +378,7 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
     empty.set_vexpand(true);
     empty.set_valign(gtk::Align::Center);
     empty.set_halign(gtk::Align::Center);
-    let art = gtk::Image::from_paintable(logo.paintable().as_ref());
+    let art = gtk::Image::from_paintable(texture.as_ref());
     art.set_pixel_size(58);
     empty.append(&art);
     let title = label("No transfers to show", "title");
@@ -557,7 +558,7 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
         shortcuts.set_visible(!condensed);
         menu.set_visible(condensed);
         brand.set_visible(width > 235);
-        logo.set_visible(width > 200);
+        logo.set_visible(has_logo && width > 200);
         header.set_decoration_layout(if condensed { Some(":close") } else { None });
         let tiny = width < 380;
         let short = height < 425 || (width < 760 && height < 550);
@@ -599,7 +600,7 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
         } else {
             outer.remove_css_class("shallow")
         }
-        art.set_visible(height >= 460);
+        art.set_visible(has_logo && height >= 460);
         hint.set_visible(height >= 460);
 
         controls.set_orientation(orientation(width < 570));

@@ -51,7 +51,7 @@ If you already manage Rust with rustup, omit `rust` and use the stable toolchain
 <summary>Ubuntu 24.04 or newer</summary>
 
 ```sh
-sudo apt install git build-essential libgtk-4-dev libssl-dev pkg-config cmake desktop-file-utils
+sudo apt install git build-essential libgtk-4-dev librsvg2-common libssl-dev pkg-config cmake desktop-file-utils
 ```
 
 Install [current stable Rust](https://rustup.rs/) if needed.
