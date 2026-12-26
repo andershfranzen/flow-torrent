@@ -73,3 +73,11 @@ paused and live transfers. The Files dialog still uses `stats()`. Run Flow's
 `selective_download_and_existing_files` and
 `explicit_file_selection_survives_initialization_and_restart` tests when
 updating this patch.
+
+## Flow peer availability patch
+
+In `src/torrent_state/live/mod.rs`, an idle requester also waits for its
+peer's bitfield to change. New HAVE messages wake only that peer's requester.
+Peers that omit the initial bitfield can still receive HAVE messages as
+pieces arrive. Run Flow's `relay_announces_new_pieces_to_idle_clients` test
+when updating this patch.

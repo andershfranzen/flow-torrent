@@ -50,7 +50,7 @@ use std::{
     num::NonZeroU32,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -487,7 +487,6 @@ impl TorrentStateLive {
             state: self.clone(),
             tx,
             counters,
-            first_message_received: AtomicBool::new(false),
             cancel_token: self.cancellation_token.child_token(),
             client_name_and_version: self.shared.client_name_and_version().to_owned(),
         };
@@ -551,7 +550,6 @@ impl TorrentStateLive {
             state: state.clone(),
             tx,
             counters,
-            first_message_received: AtomicBool::new(false),
             cancel_token: state.cancellation_token.child_token(),
             client_name_and_version: state.shared.client_name_and_version().to_owned(),
         };
@@ -1032,15 +1030,12 @@ struct PeerHandler {
     // RefCell would do, but tokio is unhappy when we use it.
     flow_control: Mutex<PeerFlowControl>,
 
-    // This is used to unpause chunk requester once the bitfield
-    // is received.
+    // Wake this peer's requester on the initial bitfield or a new HAVE.
     on_bitfield_notify: Notify,
 
     addr: SocketAddr,
     incoming: bool,
     tx: PeerTx,
-
-    first_message_received: AtomicBool,
 
     cancel_token: CancellationToken,
 
@@ -1059,14 +1054,6 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     }
 
     async fn on_received_message(&self, message: Message<'_>) -> anyhow::Result<()> {
-        // The first message must be "bitfield", but if it's not sent,
-        // assume the bitfield is all zeroes and was sent.
-        if !matches!(&message, Message::Bitfield(..))
-            && !self.first_message_received.swap(true, Ordering::Relaxed)
-        {
-            self.on_bitfield_notify.notify_waiters();
-        }
-
         match message {
             Message::Request(request) => {
                 self.on_download_request(request)
@@ -1237,7 +1224,8 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             .state
             .peers
             .with_live(self.addr, |l| {
-                l.bitfield.get(id.get_usize()).map(|p| *p).unwrap_or(true)
+                // A peer with no pieces can omit its initial bitfield.
+                l.bitfield.get(id.get_usize()).map(|p| *p).unwrap_or(false)
             })
             .unwrap_or(true);
         !have
@@ -1533,27 +1521,27 @@ impl PeerHandler {
     }
 
     fn on_have(&self, have: u32) {
-        self.state
+        let Some(index) = self.state.lengths.validate_piece_index(have) else {
+            warn!(
+                id = self.state.shared.id,
+                info_hash = ?self.state.shared.info_hash,
+                addr = ?self.addr,
+                "received have {} out of range",
+                have
+            );
+            return;
+        };
+        let changed = self
+            .state
             .peers
             .with_live_mut(self.addr, "on_have", |live| {
-                // If bitfield wasn't allocated yet, let's do it. Some clients start empty so they never
-                // send bitfields.
+                // A peer starting empty may send HAVE without an initial bitfield.
                 if live.bitfield.is_empty() {
                     live.bitfield = make_piece_bitfield(&self.state.lengths);
                 }
-                match live.bitfield.get_mut(have as usize) {
-                    Some(mut v) => *v = true,
-                    None => {
-                        warn!(
-                            id = self.state.shared.id,
-                            info_hash = ?self.state.shared.info_hash,
-                            addr = ?self.addr,
-                            "received have {} out of range",
-                            have
-                        );
-                        return;
-                    }
-                };
+                if live.bitfield.replace(index.get_usize(), true) {
+                    return false;
+                }
                 trace!("updated bitfield with have={}", have);
                 self.state
                     .peers
@@ -1561,8 +1549,11 @@ impl PeerHandler {
                 if live.seeder {
                     debug!("peer has full torrent");
                 }
+                true
             });
-        self.on_bitfield_notify.notify_waiters();
+        if changed == Some(true) {
+            self.on_bitfield_notify.notify_waiters();
+        }
     }
 
     fn on_bitfield(&self, bitfield: ByteBufOwned) -> anyhow::Result<()> {
@@ -1677,21 +1668,19 @@ impl PeerHandler {
             update_interest(self, true)?;
             aframe!(self.wait_for_request_slot()).await;
 
-            // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
+            // Subscribe before checking availability so a notification between
+            // the check and the first poll of either future isn't lost.
+            let bitfield_notify = self.on_bitfield_notify.notified();
             let new_piece_notify = self.state.new_pieces_notify.notified();
             let next = match self.acquire_next_piece()? {
                 Some(next) => next,
                 None => {
                     debug!("no pieces to request");
-                    match aframe!(tokio::time::timeout(
+                    tokio::select! {
+                        _ = bitfield_notify => debug!("peer bitfield changed"),
+                        _ = new_piece_notify => debug!("new pieces might be available"),
                         // Half of default rw timeout not to race with it.
-                        Duration::from_secs(5),
-                        new_piece_notify
-                    ))
-                    .await
-                    {
-                        Ok(()) => debug!("woken up, new pieces might be available"),
-                        Err(_) => debug!("woken up by sleep timer"),
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => debug!("woken up by sleep timer"),
                     }
                     continue;
                 }

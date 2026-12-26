@@ -795,6 +795,98 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn relay_announces_new_pieces_to_idle_clients() -> Result<()> {
+        const PIECE: usize = 16 * 1024;
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("seed/sample.bin");
+        let payload = [vec![1; PIECE], vec![2; PIECE]].concat();
+        for name in ["seed", "relay", "partial"] {
+            fs::create_dir(root.path().join(name))?;
+        }
+        fs::write(&source, &payload)?;
+        for name in ["relay", "partial"] {
+            fs::write(root.path().join(name).join("sample.bin"), &payload[..PIECE])?;
+        }
+        let torrent = create_torrent(
+            &source,
+            CreateTorrentOptions {
+                piece_length: Some(PIECE as u32),
+                ..Default::default()
+            },
+            &BlockingSpawner::new(2),
+        )
+        .await?
+        .as_bytes()?;
+
+        let start = async |name: &str, peer: Option<std::net::SocketAddr>| {
+            let session = Session::new_with_opts(
+                root.path().join(name),
+                SessionOptions {
+                    dht: None,
+                    disable_trackers: true,
+                    disable_local_service_discovery: true,
+                    listen: (name == "relay").then(|| ListenerOptions {
+                        listen_addr: "127.0.0.1:0".parse().unwrap(),
+                        ipv4_only: true,
+                        mode: ListenerMode::TcpOnly,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let job = session
+                .add_torrent(
+                    AddTorrent::from_bytes(torrent.clone()),
+                    Some(AddTorrentOptions {
+                        initial_peers: peer.map(|addr| vec![addr]),
+                        overwrite: true,
+                        ..Default::default()
+                    }),
+                )
+                .await?
+                .into_handle()
+                .unwrap();
+            job.wait_until_initialized().await?;
+            Ok::<_, anyhow::Error>((session, job))
+        };
+
+        // Only the relay listens. One client sends a bitfield, the other omits it.
+        let (relay, relay_job) = start("relay", None).await?;
+        let addr = relay.listen_addr();
+        let (_partial, partial) = start("partial", addr).await?;
+        let (_empty, empty) = start("empty", addr).await?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while empty.stats().progress_bytes != PIECE as u64
+                || relay_job.live().unwrap().stats_snapshot().peer_stats.live != 2
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("clients did not connect and share the first piece")?;
+
+        // Both clients now need a HAVE from the relay before the 5s retry.
+        let (_seed, _seed_job) = start("seed", addr).await?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::try_join!(
+                relay_job.wait_until_completed(),
+                partial.wait_until_completed(),
+                empty.wait_until_completed()
+            )
+        })
+        .await
+        .context("relay did not deliver the newly available piece promptly")??;
+        for name in ["partial", "empty"] {
+            assert_eq!(
+                fs::read(root.path().join(name).join("sample.bin"))?,
+                payload
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_adds_survive_restart() -> Result<()> {
         let root = tempfile::tempdir()?;
