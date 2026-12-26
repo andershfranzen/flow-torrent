@@ -228,22 +228,27 @@ impl TorrentStateInitializing {
             }
         };
 
-        let selected_pieces = compute_selected_pieces(
-            self.metadata.lengths(),
-            |idx| {
-                self.only_files
-                    .as_ref()
-                    .map(|o| o.contains(&idx))
-                    .unwrap_or(true)
-            },
-            &self.metadata.file_infos,
-        );
+        // Both passes visit every file. Index explicit selections once, keeping
+        // None (all files) distinct from an empty list (no files).
+        let file_infos = &self.metadata.file_infos;
+        let selected_files = self.only_files.as_ref().map(|ids| {
+            let mut selected = vec![false; file_infos.len()];
+            for &id in ids {
+                if let Some(slot) = selected.get_mut(id) {
+                    *slot = true;
+                }
+            }
+            selected
+        });
+        let is_selected = |idx: usize| selected_files.as_ref().is_none_or(|files| files[idx]);
+        let selected_pieces =
+            compute_selected_pieces(self.metadata.lengths(), is_selected, file_infos);
 
         let chunk_tracker = ChunkTracker::new(
             have_pieces.into_dyn(),
             selected_pieces,
             *self.metadata.lengths(),
-            &self.metadata.file_infos,
+            file_infos,
         )
         .context("error creating chunk tracker")?;
 
@@ -261,13 +266,8 @@ impl TorrentStateInitializing {
         self.shared
             .spawner
             .block_in_place_with_semaphore(|| {
-                for (idx, fi) in self.metadata.file_infos.iter().enumerate() {
-                    if self
-                        .only_files
-                        .as_ref()
-                        .map(|v| v.contains(&idx))
-                        .unwrap_or(true)
-                    {
+                for (idx, fi) in file_infos.iter().enumerate() {
+                    if is_selected(idx) {
                         let now = Instant::now();
                         if fi.attrs.padding {
                             continue;
