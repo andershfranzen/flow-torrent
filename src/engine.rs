@@ -37,6 +37,55 @@ impl std::ops::Deref for Session {
     }
 }
 
+/// GTK owns the session between restore and process exit. Once it hands a
+/// clone to a task, keep the full shutdown grace even if the list later looks
+/// idle. For example, delete removes the last handle before flushing JSON.
+pub struct UiSession {
+    session: Arc<Session>,
+    needs_grace: std::cell::Cell<bool>,
+}
+
+impl UiSession {
+    pub fn new(session: Arc<Session>, upnp: bool) -> Self {
+        Self {
+            session,
+            needs_grace: std::cell::Cell::new(upnp),
+        }
+    }
+
+    pub fn require_grace(&self) {
+        self.needs_grace.set(true);
+    }
+
+    pub fn for_task(&self) -> Arc<Session> {
+        self.require_grace();
+        self.session.clone()
+    }
+
+    /// Only after GTK stops dispatching work and immediately before runtime
+    /// shutdown. A paused flag alone can still mean an ongoing initial check.
+    pub async fn stop_for_exit(&self) {
+        if !self.needs_grace.get()
+            && self.with_torrents(|jobs| {
+                jobs.map(|(_, h)| h)
+                    .all(|h| h.with_state(|s| matches!(s, ManagedTorrentState::Paused(_))))
+            })
+        {
+            self.cancellation_token().cancel();
+        } else {
+            self.stop().await;
+        }
+    }
+}
+
+impl std::ops::Deref for UiSession {
+    type Target = Session;
+
+    fn deref(&self) -> &Self::Target {
+        &self.session
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -884,6 +933,65 @@ mod tests {
                 payload
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_untouched_idle_sessions_exit_immediately() -> Result<()> {
+        // Check the first poll, without timing the scheduler or the grace period.
+        async fn immediate(ui: UiSession) -> bool {
+            let ready = tokio::select! {
+                biased;
+                () = ui.stop_for_exit() => true,
+                () = std::future::ready(()) => false,
+            };
+            assert!(ui.cancellation_token().is_cancelled());
+            ready
+        }
+
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("payload");
+        let open = || persistent_session(root.path(), &folder);
+        assert!(immediate(UiSession::new(open().await?, false)).await);
+        assert!(!immediate(UiSession::new(open().await?, true)).await);
+        let path = root.path().join("sample");
+        let torrent = path.with_extension("torrent");
+        fs::write(&path, b"example")?;
+        create(path, torrent.clone(), vec![]).await?;
+        let client = open().await?;
+        let meta = inspect(client.clone(), torrent.display().to_string()).await?;
+        let job = add(
+            client.clone(),
+            Arc::new(meta),
+            folder.clone(),
+            vec![0],
+            true,
+            false,
+        )
+        .await?;
+        job.wait_until_initialized().await?;
+        assert!(immediate(UiSession::new(client, false)).await);
+        drop(job);
+
+        let client = open().await?;
+        let restored = jobs(&client).pop().context("missing paused job")?;
+        restored.wait_until_initialized().await?;
+        assert!(restored.is_paused());
+
+        // A queued operation must keep its grace even before the first poll.
+        let ui = UiSession::new(client, false);
+        let worker = ui.for_task();
+        let resume = tokio::spawn(async move { worker.unpause(&restored).await });
+        ui.stop_for_exit().await;
+        assert!(resume.is_finished());
+        resume.await??;
+
+        let client = open().await?;
+        let restored = jobs(&client).pop().context("missing live job")?;
+        restored.wait_until_initialized().await?;
+        assert!(restored.live().is_some());
+        assert!(!immediate(UiSession::new(client, false)).await);
+        assert!(restored.is_paused());
         Ok(())
     }
 

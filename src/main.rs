@@ -91,7 +91,7 @@ struct QueueStart {
 }
 struct App {
     win: gtk::ApplicationWindow,
-    session: Arc<Session>,
+    session: UiSession,
     cfg: RefCell<Config>,
     filter: Cell<usize>,
     query: gtk::SearchEntry,
@@ -179,7 +179,7 @@ impl App {
                 return;
             }
             let Some(a) = weak.upgrade() else { return };
-            let s = a.session.clone();
+            let s = a.session.for_task();
             let dest = a.cfg.borrow().folder.clone();
             let app = a.clone();
             work(
@@ -244,7 +244,7 @@ impl App {
             self.refresh(false);
             return;
         }
-        let s = self.session.clone();
+        let s = self.session.for_task();
         let a = self.clone();
         work(
             &self.win,
@@ -419,7 +419,7 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
     let a = Rc::new(App {
         win: win.clone(),
         nodes: Cell::new(responsive_nodes(&s)),
-        session: s,
+        session: UiSession::new(s, cfg.upnp),
         lan_enabled: cfg.lan,
         lookups,
         pending: Default::default(),
@@ -534,7 +534,7 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
                 }
                 handles
             };
-            let s = app.session.clone();
+            let s = app.session.for_task();
             work(
                 &app.win,
                 async move {
@@ -808,7 +808,7 @@ fn main() -> Result<()> {
     });
     app.run();
     if let Some(a) = current.borrow().as_ref() {
-        rt.block_on(a.session.stop())
+        rt.block_on(a.session.stop_for_exit())
     }
     rt.shutdown_timeout(Duration::from_secs(3));
     Ok(())

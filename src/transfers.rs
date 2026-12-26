@@ -629,7 +629,7 @@ impl App {
                 job: h.clone(),
                 pause_requested: None,
             }));
-            let s = self.session.clone();
+            let s = self.session.for_task();
             let job = h.clone();
             let task = tokio::spawn(async move { s.unpause(&job).await });
             // Give GTK a turn even when the worker finishes immediately.
