@@ -157,25 +157,25 @@ fn action(w: &Window, p: &Panel, text: &str, f: impl Fn(&Window, &Button) + 'sta
     b
 }
 
+mod file_model;
+use file_model::FileModel;
+
 #[derive(Clone)]
 struct FileList {
-    selection: gtk::MultiSelection,
+    selection: FileModel,
     lengths: Rc<Vec<u64>>,
 }
 
 impl FileList {
-    fn new(p: &Panel, items: impl Iterator<Item = (String, u64)>, only: Option<&[usize]>) -> Self {
-        let names = gtk::StringList::default();
-        let lengths = Rc::new(
-            items
-                .map(|(name, len)| {
-                    names.append(&name);
-                    len
-                })
-                .collect::<Vec<_>>(),
-        );
-        let count = names.n_items();
-        let selection = gtk::MultiSelection::new(Some(names));
+    fn new(
+        p: &Panel,
+        lengths: Vec<u64>,
+        only: Option<&[usize]>,
+        name: impl Fn(usize) -> String + 'static,
+    ) -> Self {
+        let lengths = Rc::new(lengths);
+        let count = lengths.len() as u32;
+        let selection = FileModel::new(count, name);
         if let Some(indices) = only {
             let selected = gtk::Bitset::new_empty();
             for &i in indices {
@@ -271,7 +271,7 @@ impl FileList {
         let sizes = self.lengths.clone();
         let total = Cell::new(0);
         let button = button.downgrade();
-        let update = move |model: &gtk::MultiSelection, start: u32, count: u32| {
+        let update = move |model: &FileModel, start: u32, count: u32| {
             let Some(button) = button.upgrade() else {
                 return;
             };
@@ -284,11 +284,17 @@ impl FileList {
                 }
             } else {
                 let selected = model.selection();
-                sizes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, len)| selected.contains(i as u32).then_some(*len))
-                    .sum()
+                if selected.is_empty() {
+                    0
+                } else if selected.size() == sizes.len() as u64 {
+                    sizes.iter().sum()
+                } else {
+                    sizes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, len)| selected.contains(i as u32).then_some(*len))
+                        .sum()
+                }
             };
             total.set(bytes);
             button.set_label(&format!("Add transfer   ·   {}", size(bytes)));
@@ -537,12 +543,22 @@ impl App {
         p.append(&line);
         let dest = input(&line, "", &path.display().to_string());
         browse(&w, &line, &dest, true);
+        let source = r.clone();
         let files = FileList::new(
             &p,
-            r.info
-                .iter_file_details()
-                .map(|f| (f.filename.to_pathbuf().display().to_string(), f.len)),
+            r.info.iter_file_lengths().collect(),
             r.only_files.as_deref(),
+            move |i| {
+                source
+                    .info
+                    .iter_file_details()
+                    .nth(i)
+                    .unwrap()
+                    .filename
+                    .to_pathbuf()
+                    .display()
+                    .to_string()
+            },
         );
         let tag = input(&p, "", "");
         tag.set_placeholder_text(Some("Category or tags (optional)"));
@@ -663,16 +679,20 @@ impl App {
             let Some(meta) = job.metadata.load_full() else {
                 return;
             };
-            let st = job.stats();
-            let items = meta.file_infos.iter().enumerate().map(|(i, f)| {
-                let bytes = st.file_progress.get(i).copied().unwrap_or_default();
-                let percent = 100. * bytes as f64 / f.len.max(1) as f64;
-                (
-                    format!("{percent:3.0}%    {}", f.relative_filename.display()),
-                    f.len,
+            let progress = job.stats().file_progress;
+            file_list.get_or_init(|| {
+                FileList::new(
+                    content,
+                    meta.file_infos.iter().map(|f| f.len).collect(),
+                    job.only_files().as_deref(),
+                    move |i| {
+                        let f = &meta.file_infos[i];
+                        let bytes = progress.get(i).copied().unwrap_or_default();
+                        let percent = 100. * bytes as f64 / f.len.max(1) as f64;
+                        format!("{percent:3.0}%    {}", f.relative_filename.display())
+                    },
                 )
             });
-            file_list.get_or_init(|| FileList::new(content, items, job.only_files().as_deref()));
         });
         let peers = Rc::new(peers::PeerList::new(&page("Peers")));
         let trackers = page("Trackers");
