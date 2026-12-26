@@ -721,20 +721,40 @@ mod tests {
             assert!(c.limits_at(h).download_bps.is_none());
         }
     }
+
+    enum Lookup {
+        Deep,
+        EmptyBootstrap,
+        Disconnect,
+        CancelRetry,
+    }
+
     // Each loopback DHT node knows only the next one. Only the last
     // get_peers response contains a seeder, beyond the old four-hop limit.
     #[tokio::test]
     async fn trackerless_magnet_follows_deep_referrals() -> Result<()> {
-        resolve_chain(false).await
+        resolve_chain(Lookup::Deep).await
     }
 
     #[tokio::test]
     async fn trackerless_magnet_recovers_without_cached_contacts() -> Result<()> {
-        resolve_chain(true).await
+        resolve_chain(Lookup::EmptyBootstrap).await
     }
 
-    async fn resolve_chain(empty_bootstrap: bool) -> Result<()> {
+    #[tokio::test]
+    async fn trackerless_magnet_retries_a_rediscovered_disconnected_peer() -> Result<()> {
+        resolve_chain(Lookup::Disconnect).await
+    }
+
+    #[tokio::test]
+    async fn metadata_retry_skips_invalid_peers_and_stops_on_cancel() -> Result<()> {
+        resolve_chain(Lookup::CancelRetry).await
+    }
+
+    async fn resolve_chain(case: Lookup) -> Result<()> {
         use tokio::net::UdpSocket;
+        let empty_bootstrap = matches!(case, Lookup::EmptyBootstrap);
+        let disconnect = matches!(case, Lookup::Disconnect);
         let root = tempfile::tempdir()?;
         let path = root.path().join("sample.bin");
         fs::write(&path, vec![42; 65536])?;
@@ -774,10 +794,38 @@ mod tests {
         )
         .await?;
         job.wait_until_initialized().await?;
-        let port = seed.listen_addr().unwrap().port();
-        let mut next = None;
         let mut servers = tokio::task::JoinSet::new();
+        let seeder = seed.listen_addr().unwrap();
+        let peer = if disconnect {
+            // Close the first handshake. Only a second connection to the
+            // same advertised address can reach the real seeder.
+            let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = proxy.local_addr()?;
+            servers.spawn(async move {
+                drop(proxy.accept().await?);
+                let (mut client, _) = proxy.accept().await?;
+                let mut backend = tokio::net::TcpStream::connect(seeder).await?;
+                tokio::io::copy_bidirectional(&mut client, &mut backend).await?;
+                Ok::<_, anyhow::Error>(())
+            });
+            addr
+        } else {
+            seeder
+        };
+        let mut listeners = Vec::new();
+        let mut ports = vec![peer.port()];
+        if matches!(case, Lookup::CancelRetry) {
+            ports.clear();
+            for _ in 0..3 {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                ports.push(listener.local_addr()?.port());
+                listeners.push(listener);
+            }
+        }
+        let repeat = disconnect || !listeners.is_empty();
+        let mut next = None;
         for (index, socket) in sockets.into_iter().enumerate().rev() {
+            let ports = ports.clone();
             let referral = next;
             next = Some(socket.local_addr()?.port().to_be_bytes());
             servers.spawn(async move {
@@ -801,16 +849,19 @@ mod tests {
                         reply.extend([127, 0, 0, 1]);
                         reply.extend(next_port);
                     } else if packet.windows(9).any(|w| w == b"get_peers") {
-                        reply.extend(b"6:valuesl6:");
-                        reply.extend([127, 0, 0, 1]);
-                        reply.extend(port.to_be_bytes());
+                        reply.extend(b"6:valuesl");
+                        for port in &ports {
+                            reply.extend(b"6:");
+                            reply.extend([127, 0, 0, 1]);
+                            reply.extend(port.to_be_bytes());
+                        }
                         reply.push(b'e');
                     }
                     reply.extend(b"e1:t2:");
                     reply.extend(&packet[t + 5..t + 7]);
                     reply.extend(b"1:y1:re");
                     socket.send_to(&reply, from).await?;
-                    if referral.is_none() {
+                    if referral.is_none() && !repeat {
                         return Ok::<_, anyhow::Error>(());
                     }
                 }
@@ -826,6 +877,45 @@ mod tests {
         )
         .await?;
         let progress = client.get_dht().unwrap().watch_lookup(job.info_hash());
+        if let [invalid, first, second] = listeners.as_slice() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            // Advertise the malformed peer first on both rounds. Only the two
+            // clean disconnects qualify, and they share a single retry.
+            let peers = async {
+                let mut hello = [0; 68];
+                let (mut bad, _) = invalid.accept().await?;
+                bad.read_exact(&mut hello).await?;
+                bad.write_all(&[0; 68]).await?;
+                drop(bad);
+                for listener in [first, second] {
+                    let (mut stream, _) = listener.accept().await?;
+                    stream.read_exact(&mut hello).await?;
+                }
+                let (mut retry, _) = tokio::select! {
+                    r = first.accept() => r?,
+                    r = second.accept() => r?,
+                    _ = invalid.accept() => bail!("retried malformed handshake"),
+                };
+                retry.read_exact(&mut hello).await?;
+                Ok::<_, anyhow::Error>(retry)
+            };
+            let mut retry = tokio::select! {
+                _ = inspect(client.clone(), magnet(&job)) => bail!("unexpected lookup result"),
+                result = tokio::time::timeout(Duration::from_secs(18), peers) => result??,
+            };
+            // Dropping inspect must close the in-flight retry without stopping the session.
+            let eof = tokio::time::timeout(Duration::from_secs(1), retry.read_u8()).await?;
+            assert_eq!(eof.unwrap_err().kind(), ErrorKind::UnexpectedEof);
+            for listener in listeners {
+                assert_eq!(
+                    listener.into_std()?.accept().unwrap_err().kind(),
+                    ErrorKind::WouldBlock
+                );
+            }
+            client.stop().await;
+            seed.stop().await;
+            return Ok(());
+        }
         let resolved = tokio::time::timeout(
             Duration::from_secs(18),
             inspect(client.clone(), magnet(&job)),
@@ -836,7 +926,7 @@ mod tests {
         assert_eq!(peers, 1);
         assert_eq!(refreshes, usize::from(empty_bootstrap));
         assert_eq!(resolved.info_hash, job.info_hash());
-        assert!(resolved.seen_peers.contains(&seed.listen_addr().unwrap()));
+        assert_eq!(resolved.seen_peers, vec![peer]);
         client.stop().await;
         seed.stop().await;
         Ok(())
