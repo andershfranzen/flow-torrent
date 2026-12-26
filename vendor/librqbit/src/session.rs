@@ -1464,22 +1464,14 @@ impl Session {
     }
 
     pub async fn delete(&self, id: TorrentIdOrHash, delete_files: bool) -> anyhow::Result<()> {
-        let id = match id {
-            TorrentIdOrHash::Id(id) => id,
-            TorrentIdOrHash::Hash(h) => self
-                .db
-                .read()
-                .torrents
-                .values()
-                .find_map(|v| {
-                    if v.info_hash() == h {
-                        Some(v.id())
-                    } else {
-                        None
-                    }
-                })
-                .context("no such torrent in db")?,
-        };
+        let id = self.get(id).context("no such torrent in db")?.id();
+        // Keep the handle and payload intact if the persistence store rejects deletion.
+        if let Some(p) = self.persistence.as_ref() {
+            p.delete(id)
+                .await
+                .context("error deleting torrent from persistence database")?;
+        }
+
         let removed = self
             .db
             .write()
@@ -1515,17 +1507,6 @@ impl Session {
                     .storage_factory
                     .create(removed.shared(), &metadata)
             });
-
-        if let Some(p) = self.persistence.as_ref() {
-            if let Err(e) = p.delete(id).await {
-                error!(
-                    ?id,
-                    "error deleting torrent from persistence database: {e:#}"
-                );
-            } else {
-                debug!(?id, "deleted torrent from persistence database")
-            }
-        }
 
         match (storage, delete_files) {
             (Err(e), true) => return Err(e).context("torrent deleted, but could not delete files"),
