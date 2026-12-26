@@ -1,4 +1,4 @@
-use std::{any::TypeId, collections::HashMap, path::PathBuf};
+use std::{any::TypeId, collections::HashMap, path::PathBuf, sync::Arc};
 
 use crate::{
     api::TorrentIdOrHash,
@@ -29,7 +29,7 @@ struct SerializedSessionDatabase {
 pub struct JsonSessionPersistenceStore {
     output_folder: PathBuf,
     db_filename: PathBuf,
-    db_content: tokio::sync::RwLock<SerializedSessionDatabase>,
+    db_content: Arc<tokio::sync::RwLock<SerializedSessionDatabase>>,
     spawner: BlockingSpawner,
 }
 
@@ -65,7 +65,7 @@ impl JsonSessionPersistenceStore {
         Ok(Self {
             db_filename,
             output_folder,
-            db_content: tokio::sync::RwLock::new(db),
+            db_content: Arc::new(tokio::sync::RwLock::new(db)),
             spawner,
         })
     }
@@ -85,35 +85,19 @@ impl JsonSessionPersistenceStore {
     }
 
     async fn flush(&self) -> anyhow::Result<()> {
-        // we don't need the write lock technically, but we need to stop concurrent modifications
-        let db_content = self.db_content.write().await;
-        let tmp_filename = format!("{}.tmp", self.db_filename.to_str().unwrap());
-        let mut tmp = tokio::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp_filename)
-            .await
-            .with_context(|| format!("error opening {tmp_filename:?}"))?;
-        trace!(?tmp_filename, "opened temp file");
-
-        let mut buf = Vec::new();
-        serde_json::to_writer(&mut buf, &*db_content).context("error serializing")?;
-
-        trace!(?tmp_filename, "serialized DB as JSON");
-        tmp.write_all(&buf)
-            .await
-            .with_context(|| format!("error writing {tmp_filename:?}"))?;
-        tmp.flush()
-            .await
-            .context("error flushing persistence file")?;
-        trace!(?tmp_filename, "wrote to temp file");
-
-        tokio::fs::rename(&tmp_filename, &self.db_filename)
-            .await
-            .context("error renaming persistence file")?;
-        trace!(filename=?self.db_filename, "wrote persistence");
-        Ok(())
+        // A cancelled async caller must not release the lock while a filesystem
+        // operation is still using the shared temporary file.
+        let db = self.db_content.clone().write_owned().await;
+        let filename = self.db_filename.clone();
+        tokio::task::spawn_blocking(move || {
+            let tmp = filename.with_extension("json.tmp");
+            let buf = serde_json::to_vec(&*db).context("error serializing")?;
+            std::fs::write(&tmp, buf).with_context(|| format!("error writing {tmp:?}"))?;
+            std::fs::rename(&tmp, &filename).context("error renaming persistence file")?;
+            trace!(?filename, "wrote persistence");
+            Ok(())
+        })
+        .await?
     }
 
     fn torrent_bytes_filename(&self, info_hash: &Id20) -> PathBuf {
@@ -131,7 +115,7 @@ impl JsonSessionPersistenceStore {
             .session
             .upgrade()
             .and_then(|session| session.get(torrent.id().into()))
-            .is_some_and(|current| std::sync::Arc::ptr_eq(&current, torrent))
+            .is_some_and(|current| Arc::ptr_eq(&current, torrent))
     }
 
     async fn update_db(
