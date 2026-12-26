@@ -628,6 +628,24 @@ fn dashboard() -> Result<()> {
     a.refresh(false);
     pump(1500);
     capture("magnet-ready", 1100, 720);
+    for (name, paused) in [("Pause all", true), ("Resume all", false)] {
+        a.cfg.borrow_mut().queue.push(job.info_hash().as_string());
+        descendants(win.upcast_ref())
+            .into_iter()
+            .filter_map(|obj| obj.downcast::<Button>().ok())
+            .find(|b| b.label().as_deref() == Some(name))
+            .unwrap()
+            .emit_clicked();
+        assert!(a.cfg.borrow().queue.is_empty());
+        assert!(Config::load()?.queue.is_empty());
+        for _ in 0..50 {
+            if jobs(&s).iter().all(|h| h.is_paused() == paused) {
+                break;
+            }
+            pump(20);
+        }
+        assert!(jobs(&s).iter().all(|h| h.is_paused() == paused));
+    }
     win.close();
     Ok(())
 }
