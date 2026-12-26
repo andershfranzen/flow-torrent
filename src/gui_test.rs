@@ -829,7 +829,24 @@ fn queue_dispatch() -> Result<()> {
     drain();
     pump_until(&|| jobs(&s).iter().all(|job| job.is_paused()));
     assert!(Config::load()?.queue.is_empty());
-    win.close();
+
+    // Closing the last window must finish a cancellation already in flight
+    // without starting another queued job.
+    start();
+    a.toggle(h.clone());
+    assert!(a.change(|c| c.queue.push(order[17].clone())));
+    app.connect_activate(move |_| win.close());
+    app.run_with_args(&["flow-queue-test"]);
+    rt.block_on(s.stop());
+    let restored = rt.block_on(session())?;
+    for key in [&order[16], &order[17]] {
+        let job = restored
+            .get(librqbit::api::TorrentIdOrHash::parse(key)?)
+            .unwrap();
+        rt.block_on(job.wait_until_initialized())?;
+        assert!(job.is_paused());
+    }
+    assert_eq!(Config::load()?.queue, [order[17].clone()]);
     Ok(())
 }
 
