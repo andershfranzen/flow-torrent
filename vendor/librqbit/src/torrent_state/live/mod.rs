@@ -30,7 +30,7 @@
 // - ANY STATE -> dead (on error)
 // - ANY STATE -> not_needed (when we don't need to talk to the peer anymore)
 //
-// When the peer dies, it's rescheduled with exponential backoff.
+// Retry an interrupted download once before applying exponential backoff.
 //
 // > NOTE: deadlock notice:
 // > peers and stateLocked are behind 2 different locks.
@@ -1268,8 +1268,8 @@ impl PeerHandler {
         };
         let prev = pe.value_mut().take_state(peers);
 
-        match prev {
-            PeerState::Connecting(_) => {}
+        let interrupted_download = match prev {
+            PeerState::Connecting(_) => false,
             PeerState::Live(live) => {
                 let mut g = self.state.lock_write("mark_chunk_requests_canceled");
 
@@ -1297,6 +1297,7 @@ impl PeerHandler {
                 if released > 0 || had_inflight {
                     self.state.new_pieces_notify.notify_waiters();
                 }
+                released > 0 && live.received_requested_chunk
             }
             PeerState::NotNeeded => {
                 // Restore it as std::mem::take() replaced it above.
@@ -1317,7 +1318,7 @@ impl PeerHandler {
             }
         };
 
-        let _error = match error {
+        let error = match error {
             Some(e) => e,
             None => {
                 trace!("peer died without errors, not re-queueing");
@@ -1326,7 +1327,7 @@ impl PeerHandler {
             }
         };
 
-        self.counters.errors.fetch_add(1, Ordering::Relaxed);
+        let first_error = self.counters.errors.fetch_add(1, Ordering::Relaxed) == 0;
 
         if self.state.is_finished_and_no_active_streams() {
             debug!("torrent finished, not re-queueing");
@@ -1345,7 +1346,23 @@ impl PeerHandler {
             return Ok(());
         }
 
-        let backoff = pe.value_mut().stats.backoff.next();
+        // Flow: a short transfer may lose its only peer before a whole piece
+        // can be verified. Only shorten the first transport loss. The error
+        // counter survives piece verification, which resets the backoff.
+        let transient = match error {
+            Error::PeerDisconnected => true,
+            Error::Read(e) | Error::Write(e) => {
+                use std::io::ErrorKind::*;
+                matches!(e.kind(), ConnectionReset | ConnectionAborted | BrokenPipe)
+            }
+            _ => false,
+        };
+        let quick_retry = first_error && interrupted_download && transient;
+        let backoff = if quick_retry {
+            Some(Duration::from_millis(rand::random_range(400..=600)))
+        } else {
+            pe.value_mut().stats.backoff.next()
+        };
 
         // Prevent deadlocks.
         drop(pe);
@@ -1366,11 +1383,28 @@ impl PeerHandler {
                     trace!("waiting to reconnect again");
                     tokio::time::sleep(dur).await;
                     trace!("finished waiting");
+                    if self.state.cancellation_token.is_cancelled() {
+                        return Ok(());
+                    }
                     let should_requeue = self
                         .state
                         .peers
                         .with_peer_mut(handle, "dead_to_queued", |peer| {
+                            // An incoming connection may have arrived and
+                            // failed during the wait, leaving us Dead again.
+                            if quick_retry
+                                && peer.stats.counters.errors.load(Ordering::Relaxed) != 1
+                            {
+                                return false;
+                            }
                             match peer.get_state() {
+                                PeerState::Dead
+                                    if quick_retry
+                                        && self.state.is_finished_and_no_active_streams() =>
+                                {
+                                    peer.set_not_needed(&self.state.peers);
+                                    false
+                                }
                                 PeerState::Dead => {
                                     peer.set_state(PeerState::Queued, &self.state.peers);
                                     true

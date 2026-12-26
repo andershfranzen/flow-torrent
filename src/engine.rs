@@ -1755,6 +1755,73 @@ mod tests {
         seed.stop().await;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn interrupted_download_retries_promptly_only_once() -> Result<()> {
+        use tokio::io::{AsyncReadExt, copy};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::time::timeout;
+
+        let root = tempfile::tempdir()?;
+        let src = root.path().to_owned();
+        let file = src.join("sample.bin");
+        fs::write(&file, vec![42; 256 * 1024])?;
+        let torrent = src.join("sample.torrent");
+        create(file, torrent.clone(), vec![]).await?;
+        let seed = Session::new_with_opts(
+            src.clone(),
+            SessionOptions {
+                dht: None,
+                disable_trackers: true,
+                disable_local_service_discovery: true,
+                listen: Some(ListenerOptions {
+                    mode: ListenerMode::TcpOnly,
+                    listen_addr: "127.0.0.1:0".parse()?,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let inspect_file = |s| inspect(s, torrent.display().to_string());
+        let meta = Arc::new(inspect_file(seed.clone()).await?);
+        let seeder = add(seed.clone(), meta, src, vec![0], false, true).await?;
+        seeder.wait_until_initialized().await?;
+        assert!(seeder.stats().finished);
+
+        let proxy = TcpListener::bind("127.0.0.1:0").await?;
+        let dest = root.path().join("client");
+        let client = persistent_session(root.path(), &dest).await?;
+        let mut meta = inspect_file(client.clone()).await?;
+        meta.seen_peers.push(proxy.local_addr()?);
+        let job = add(client.clone(), Arc::new(meta), dest, vec![0], false, false).await?;
+
+        // Cut the same piece twice after several requested chunks. Normal
+        // backoff starts at ten seconds, well outside both test windows.
+        for _ in 0..2 {
+            timeout(Duration::from_secs(5), async {
+                let (mut downstream, _) = proxy.accept().await?;
+                let mut upstream = TcpStream::connect(seed.listen_addr().unwrap()).await?;
+                let (mut cr, mut cw) = downstream.split();
+                let (sr, mut sw) = upstream.split();
+                let mut partial = sr.take(128 * 1024);
+                tokio::select! {
+                    result = copy(&mut partial, &mut cw) => assert_eq!(result?, 128 * 1024),
+                    _ = copy(&mut cr, &mut sw) => bail!("client disconnected early"),
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
+        assert!(
+            timeout(Duration::from_secs(1), proxy.accept())
+                .await
+                .is_err()
+        );
+        assert_eq!(job.live().unwrap().stats_snapshot().peer_stats.dead, 1);
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn local_swarm() -> Result<()> {
         transfer_from(ListenerMode::TcpOnly).await
