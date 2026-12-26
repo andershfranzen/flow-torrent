@@ -85,6 +85,11 @@ fn work<T: Send + 'static>(
     });
 }
 type Ui = Rc<App>;
+
+fn can_resume(job: &Job) -> bool {
+    job.is_paused() || job.with_state(|s| matches!(s, librqbit::ManagedTorrentState::Error(_)))
+}
+
 struct App {
     win: gtk::ApplicationWindow,
     session: Arc<Session>,
@@ -94,10 +99,15 @@ struct App {
     sort: gtk::DropDown,
     list: Panel,
     lookups: Panel,
+    transfers: gtk::ScrolledWindow,
     pending: RefCell<std::collections::HashSet<String>>,
     lan_enabled: bool,
     nodes: Cell<Option<(usize, usize)>>,
     empty: Panel,
+    empty_title: Label,
+    empty_hint: Label,
+    empty_action: Button,
+    bulk: Panel,
     rows: RefCell<HashMap<usize, Row>>,
     selected: Cell<Option<usize>>,
     metrics: Vec<Label>,
@@ -112,6 +122,111 @@ struct App {
     busy: Cell<bool>,
 }
 impl App {
+    fn update_empty(&self, count: usize, show: bool) {
+        self.bulk.set_sensitive(count > 0);
+        self.empty.set_visible(show);
+        if !show {
+            return;
+        }
+        let (title, hint, action) = if count == 0 {
+            (
+                "No transfers yet",
+                "Drop a torrent here or paste a magnet link with Ctrl+V",
+                "Open torrent file",
+            )
+        } else {
+            (
+                "No matching transfers",
+                "Try another search or clear the current filters.",
+                "Clear filters",
+            )
+        };
+        if self.empty_title.label() != title {
+            self.empty_title.set_label(title);
+            self.empty_hint.set_label(hint);
+            self.empty_action.set_label(action);
+        }
+    }
+
+    fn focus_row(&self, from: Option<&gtk::Widget>, forward: bool) {
+        let step = |row: &gtk::Widget| {
+            if forward {
+                row.next_sibling()
+            } else {
+                row.prev_sibling()
+            }
+        };
+        let mut next = match from {
+            Some(row) => step(row),
+            None if forward => self.list.first_child(),
+            None => self.list.last_child(),
+        };
+        while let Some(row) = next {
+            if row.is_visible() && row.grab_focus() {
+                break;
+            }
+            next = step(&row);
+        }
+    }
+
+    fn dashboard_key(self: &Ui, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
+        use glib::Propagation::{Proceed, Stop};
+        let focus = GtkWindowExt::focus(&self.win);
+        if let Some(w) = &focus
+            && (w.is::<gtk::Editable>()
+                || w.ancestor(gtk::Popover::static_type()).is_some()
+                || w.is_ancestor(&self.query))
+        {
+            return Proceed;
+        }
+        let mods = mods & gtk::accelerator_get_default_mod_mask();
+        if mods == gdk::ModifierType::CONTROL_MASK {
+            match key.to_lower() {
+                gdk::Key::o => self.pick_file(),
+                gdk::Key::n => self.add_dialog(String::new()),
+                gdk::Key::f => {
+                    self.query.grab_focus();
+                    self.query.select_region(0, -1);
+                }
+                gdk::Key::q => self.win.close(),
+                gdk::Key::v => self.paste_transfer(),
+                _ => return Proceed,
+            }
+            return Stop;
+        }
+        // A selected row can remain highlighted while a button, dropdown or
+        // lookup has focus. Only a focused row owns transfer shortcuts.
+        let Some(row) = focus.filter(|w| w.parent().as_ref() == Some(self.list.upcast_ref()))
+        else {
+            return Proceed;
+        };
+        if !mods.is_empty() {
+            return Proceed;
+        }
+        match key {
+            gdk::Key::Up => self.focus_row(Some(&row), false),
+            gdk::Key::Down => self.focus_row(Some(&row), true),
+            gdk::Key::Home => self.focus_row(None, true),
+            gdk::Key::End => self.focus_row(None, false),
+            _ => {
+                let Some(h) = self
+                    .selected
+                    .get()
+                    .and_then(|id| self.session.get(id.into()))
+                else {
+                    return Proceed;
+                };
+                match key {
+                    gdk::Key::space => self.toggle(h),
+                    gdk::Key::Return | gdk::Key::KP_Enter => self.details(h),
+                    gdk::Key::Delete => self.remove(h),
+                    _ => return Proceed,
+                }
+            }
+        }
+        Stop
+    }
+
     fn notify(self: &Ui, text: &str) {
         self.message.set_text(text);
         self.toast.set_reveal_child(true);
@@ -193,7 +308,7 @@ impl App {
                     if let Some(h) = h {
                         app.change(|c| c.queue.push(h.info_hash().as_string()));
                         app.notify("Added from watched folder");
-                        app.refresh(false);
+                        app.refresh(true);
                     }
                 },
             );
@@ -221,9 +336,10 @@ impl App {
     fn toggle(self: &Ui, h: Job) {
         let key = h.info_hash().as_string();
         if self.cfg.borrow().queue.contains(&key) {
-            self.change(|c| c.queue.retain(|k| k != &key));
-            self.notify("Removed from queue");
-            self.refresh(false);
+            if self.change(|c| c.queue.retain(|k| k != &key)) {
+                self.notify("Removed from queue");
+                self.refresh(true);
+            }
             return;
         }
         let s = self.session.clone();
@@ -231,13 +347,13 @@ impl App {
         work(
             &self.win,
             async move {
-                if h.is_paused() {
+                if can_resume(&h) {
                     s.unpause(&h).await
                 } else {
                     s.pause(&h).await
                 }
             },
-            move |_| a.refresh(false),
+            move |_| a.refresh(true),
         );
     }
 }
@@ -266,6 +382,7 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
     win.set_child(Some(&shell));
     let cards = panel(false, 12);
     cards.set_vexpand(false);
+    cards.set_homogeneous(true);
     outer.append(&cards);
     let rates = panel(false, 12);
     let summary = panel(false, 12);
@@ -294,6 +411,15 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
         flex(&t);
         heading.append(&t);
         let n = label("", "dim");
+        n.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        n.set_has_tooltip(true);
+        n.connect_query_tooltip(|note, _, _, _, tip| {
+            if note.layout().is_ellipsized() {
+                tip.set_text(Some(&note.label()));
+                return true;
+            }
+            false
+        });
         if i < 2 {
             heading.append(&n)
         }
@@ -336,7 +462,8 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
     controls.append(&search);
     controls.append(&filters);
     let query = gtk::SearchEntry::new();
-    query.set_placeholder_text(Some("Search name or tag"));
+    query.set_placeholder_text(Some("Search transfers"));
+    query.set_tooltip_text(Some("Search by name, tag or hash  Ctrl+F"));
     flex(&query);
     let sort = gtk::DropDown::from_strings(&["Newest", "Name", "Size", "Speed"]);
     let dropdown_width = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
@@ -348,6 +475,7 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
     list.set_valign(gtk::Align::Start);
     let table = panel(true, 0);
     table.add_css_class("table");
+    table.set_overflow(gtk::Overflow::Hidden);
     let body = panel(true, 0);
     let lookups = panel(true, 0);
     body.append(&lookups);
@@ -362,22 +490,27 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
     let art = gtk::Image::from_paintable(logo.paintable().as_ref());
     art.set_pixel_size(58);
     empty.append(&art);
-    let title = label("No transfers to show", "title");
+    let title = label("", "title");
     title.set_xalign(0.5);
+    title.set_wrap(true);
+    title.set_justify(gtk::Justification::Center);
     empty.append(&title);
-    let hint = label(
-        "Drop a torrent here or paste a magnet link with Ctrl+V",
-        "dim",
-    );
+    let hint = label("", "dim");
     hint.set_wrap(true);
     hint.set_justify(gtk::Justification::Center);
     pad(&hint, 4);
     empty.append(&hint);
+    let open = Button::new();
+    open.set_halign(gtk::Align::Center);
+    empty.append(&open);
     let overlay = gtk::Overlay::new();
     overlay.set_vexpand(true);
     overlay.set_child(Some(&table));
     overlay.add_overlay(&empty);
     let message = label("", "toast");
+    message.set_wrap(true);
+    message.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    message.set_justify(gtk::Justification::Center);
     let toast = gtk::Revealer::builder()
         .child(&message)
         .halign(gtk::Align::Center)
@@ -387,6 +520,7 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
         .transition_duration(180)
         .build();
     overlay.add_overlay(&toast);
+    toast.set_can_target(false);
     outer.append(&overlay);
     let bottom = panel(false, 8);
     let footer = label("", "dim");
@@ -403,6 +537,7 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
         session: s,
         lan_enabled: cfg.lan,
         lookups,
+        transfers: transfers.clone(),
         pending: Default::default(),
         cfg: RefCell::new(cfg),
         filter: Cell::new(0),
@@ -410,6 +545,10 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
         query: query.clone(),
         list,
         empty: empty.clone(),
+        empty_title: title,
+        empty_hint: hint.clone(),
+        empty_action: open.clone(),
+        bulk: bulk.clone(),
         rows: Default::default(),
         selected: Cell::new(None),
         metrics,
@@ -458,17 +597,54 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
     let app = a.clone();
     query.connect_search_changed(move |_| app.refresh(false));
     let app = a.clone();
+    query.connect_activate(move |_| {
+        // Enter may precede the delayed search-changed signal.
+        app.refresh(false);
+        app.focus_row(None, true);
+    });
+    let app = a.clone();
+    query.connect_stop_search(move |entry| {
+        entry.set_text("");
+        app.refresh(false);
+        let selected = app
+            .selected
+            .get()
+            .and_then(|id| app.rows.borrow().get(&id).map(|row| row.base.clone()));
+        if let Some(row) = selected {
+            row.grab_focus();
+        } else {
+            GtkWindowExt::set_focus(&app.win, gtk::Widget::NONE);
+        }
+    });
+    let app = a.clone();
     sort.connect_selected_notify(move |_| app.refresh(false));
     let app = a.clone();
     let plus = button("＋  Add", move || app.add_dialog(String::new()));
     plus.add_css_class("accent");
+    plus.set_tooltip_text(Some("Add transfer  Ctrl+N"));
     filters.append(&plus);
     let app = a.clone();
-    let open = button("Open torrent file", move || app.pick_file());
-    open.set_halign(gtk::Align::Center);
-    empty.append(&open);
+    open.connect_clicked(move |_| {
+        if app.rows.borrow().is_empty() {
+            app.pick_file();
+        } else {
+            app.query.set_text("");
+            first.set_active(true);
+            app.refresh(false);
+            app.focus_row(None, true);
+        }
+    });
     let shortcuts = panel(false, 6);
-    header.pack_end(&shortcuts);
+    // Let the header shrink past the desktop buttons' minimum width in a
+    // single resize. The allocation below swaps them for the compact menu.
+    let toolbar = gtk::ScrolledWindow::builder()
+        .child(&shortcuts)
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_width(true)
+        .kinetic_scrolling(false)
+        .build();
+    header.pack_end(&toolbar);
     let menu = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
         .tooltip_text("Flow menu")
@@ -479,21 +655,23 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
     popover.set_child(Some(&options));
     menu.set_popover(Some(&popover));
     header.pack_end(&menu);
-    for (name, tip, run) in [
+    for (name, tip, key, run) in [
         (
             "document-open-symbolic",
-            "Open torrent  Ctrl+O",
+            "Open torrent",
+            "Ctrl+O",
             App::pick_file as fn(&Ui),
         ),
-        ("document-new-symbolic", "Create torrent", App::creator),
-        ("emblem-system-symbolic", "Settings", App::preferences),
+        ("document-new-symbolic", "Create torrent", "", App::creator),
+        ("emblem-system-symbolic", "Settings", "", App::preferences),
     ] {
         let app = a.clone();
-        shortcuts.append(&icon(name, tip, move || run(&app)));
+        let tooltip = format!("{tip}  {key}");
+        shortcuts.append(&icon(name, tooltip.trim_end(), move || run(&app)));
         let app = a.clone();
-        options.append(&menu_item(&popover, name, tip, "", move || run(&app)));
+        options.append(&menu_item(&popover, name, tip, key, move || run(&app)));
     }
-    shortcuts.set_visible(false);
+    toolbar.set_visible(false);
     for (name, pause) in [("Resume all", false), ("Pause all", true)] {
         let app = a.clone();
         let b = button(name, move || {
@@ -501,19 +679,27 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
                 return;
             }
             let s = app.session.clone();
+            let done = app.clone();
             work(
                 &app.win,
                 async move {
+                    let mut first_error = None;
                     for h in jobs(&s) {
-                        if pause && !h.is_paused() {
-                            s.pause(&h).await?
-                        } else if !pause && h.is_paused() {
-                            s.unpause(&h).await?
+                        if pause == can_resume(&h) {
+                            continue;
+                        }
+                        let result = if pause {
+                            s.pause(&h).await
+                        } else {
+                            s.unpause(&h).await
+                        };
+                        if let Err(e) = result {
+                            first_error.get_or_insert(e);
                         }
                     }
-                    Ok(())
+                    first_error.map_or(Ok(()), Err)
                 },
-                |_| (),
+                move |_| done.refresh(true),
             )
         });
         b.add_css_class("flat");
@@ -527,7 +713,7 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
     resize.connect_resize(move |_, width, height| {
         let narrow = width < 610;
         let condensed = width < 480;
-        shortcuts.set_visible(!condensed);
+        toolbar.set_visible(!condensed);
         menu.set_visible(condensed);
         brand.set_visible(width > 235);
         logo.set_visible(width > 200);
@@ -536,11 +722,17 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
         let short = height < 425 || (width < 760 && height < 550);
         let orientation = |stack| if stack { Vertical } else { Horizontal };
         pad(&outer, if narrow { 10 } else { 20 });
-        outer.set_spacing(if width < 980 || short { 10 } else { 18 });
+        outer.set_spacing(if tiny && short {
+            6
+        } else if width < 980 || short {
+            10
+        } else {
+            18
+        });
         cards.set_orientation(orientation(width < 760));
         cards.set_spacing(if narrow { 8 } else { 12 });
         for group in [&rates, &summary] {
-            group.set_orientation(orientation(width < 310));
+            group.set_orientation(orientation(width < 270));
             group.set_spacing(if narrow { 8 } else { 12 });
         }
         if width < 980 || short {
@@ -578,18 +770,23 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
         controls.set_orientation(orientation(width < 570));
         tabs.set_visible(width >= 860);
         picker.set_visible(width < 860);
-        filters.set_orientation(orientation(width < 320));
-        filters.set_homogeneous(width < 570);
+        filters.set_orientation(orientation(width < 270));
+        filters.set_homogeneous((320..570).contains(&width));
+        picker.set_hexpand(width < 320);
+        sort.set_hexpand(width < 320);
+        let compact_add = (270..320).contains(&width);
+        if compact_add && plus.icon_name().is_none() {
+            plus.set_icon_name("list-add-symbolic");
+        } else if !compact_add && plus.icon_name().is_some() {
+            plus.set_label("＋  Add");
+        }
         bottom.set_orientation(orientation(width < 710));
         bulk.set_homogeneous(width < 710);
         let mut next = app.lookups.first_child();
         while let Some(row) = next {
             next = row.next_sibling();
             if let Some(row) = row.downcast_ref::<Panel>() {
-                row.set_orientation(orientation(width < 660));
-                if let Some(actions) = row.last_child().and_downcast::<Panel>() {
-                    actions.set_orientation(orientation(width < 435));
-                }
+                discovery::adapt_lookup(row, width);
             }
         }
         let old = last_width.replace(width);
@@ -606,30 +803,8 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
     });
     let keys = gtk::EventControllerKey::new();
     let app = a.clone();
-    keys.connect_key_pressed(move |_, k, _, mods| {
-        if mods.contains(gdk::ModifierType::CONTROL_MASK) {
-            match k {
-                gdk::Key::o => app.pick_file(),
-                gdk::Key::n => app.add_dialog(String::new()),
-                gdk::Key::f => {
-                    app.query.grab_focus();
-                }
-                gdk::Key::q => app.win.close(),
-                gdk::Key::v => app.paste_transfer(),
-                _ => return glib::Propagation::Proceed,
-            }
-        } else if let Some(h) = app.selected.get().and_then(|id| app.session.get(id.into())) {
-            match k {
-                gdk::Key::space => app.toggle(h),
-                gdk::Key::Return => app.details(h),
-                gdk::Key::Delete => app.remove(h),
-                _ => return glib::Propagation::Proceed,
-            }
-        } else {
-            return glib::Propagation::Proceed;
-        }
-        glib::Propagation::Stop
-    });
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed(move |_, k, _, mods| app.dashboard_key(k, mods));
     win.add_controller(keys);
     let drop = gtk::DropTarget::new(gio::File::static_type(), gdk::DragAction::COPY);
     let app = a.clone();
@@ -672,11 +847,16 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
         if app.cfg.borrow().scheduled {
             app.apply_limits()
         }
+        app.nodes.set(responsive_nodes(&app.session));
         app.refresh(true);
         glib::ControlFlow::Continue
     });
     win.present();
     a.monitor();
+    if !a.cfg.borrow().queue.is_empty() {
+        let app = a.clone();
+        glib::idle_add_local_once(move || app.refresh(true));
+    }
     a
 }
 fn main() -> Result<()> {

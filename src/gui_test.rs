@@ -1,6 +1,7 @@
 use super::*;
 use librqbit::{ListenerOptions, SessionOptions};
 use std::fs;
+mod menus;
 
 #[test]
 #[ignore = "Run under Xvfb with a private XDG_DATA_HOME"]
@@ -154,6 +155,12 @@ fn dashboard() -> Result<()> {
     assert_eq!(visible_count(), 0);
     assert_eq!(a.selected.get(), None);
     assert!(!alpine_row.has_css_class("selected"));
+    assert_eq!(a.empty_title.label(), "No matching transfers");
+    a.empty_action.emit_clicked();
+    assert_eq!(a.query.text(), "");
+    assert_eq!(a.filter.get(), 0);
+    assert_eq!(visible_count(), 5);
+    a.query.set_text("Terrain data");
     a.cfg
         .borrow_mut()
         .tags
@@ -190,6 +197,32 @@ fn dashboard() -> Result<()> {
     assert!(a.rows.borrow()[&largest.id()].base.prev_sibling().is_none());
     a.sort.set_selected(0);
     assert_eq!(visible_count(), 5);
+    let plain = gdk::ModifierType::empty();
+    a.query.grab_focus();
+    a.query.set_text("Alpine");
+    for key in [gdk::Key::space, gdk::Key::Delete, gdk::Key::Return] {
+        assert_eq!(a.dashboard_key(key, plain), glib::Propagation::Proceed);
+    }
+    a.query.emit_by_name::<()>("activate", &[]);
+    assert_eq!(a.selected.get(), Some(id));
+    assert!(alpine_row.has_focus());
+    a.query.set_text("");
+    a.refresh(false);
+    assert_eq!(
+        a.dashboard_key(gdk::Key::Home, plain),
+        glib::Propagation::Stop
+    );
+    assert!(a.list.first_child().unwrap().has_focus());
+    assert_eq!(
+        a.dashboard_key(gdk::Key::End, plain),
+        glib::Propagation::Stop
+    );
+    assert!(a.list.last_child().unwrap().has_focus());
+    gtk::prelude::GtkWindowExt::set_focus(&win, gtk::Widget::NONE);
+    a.selected.set(None);
+    for row in a.rows.borrow().values() {
+        row.base.remove_css_class("selected");
+    }
     if let Ok(path) = std::env::var("FLOW_CAPTURE") {
         for i in 0..std::env::var("FLOW_SECONDS")
             .ok()
@@ -206,10 +239,10 @@ fn dashboard() -> Result<()> {
         assert!(status.success());
     }
     for (width, height, name) in [
+        (280, 350, "tiny"),
         (820, 640, "tablet"),
         (410, 810, "narrow"),
         (330, 440, "small"),
-        (280, 350, "tiny"),
         (520, 510, "medium"),
         (640, 480, "compact"),
         (905, 590, "mid"),
@@ -287,6 +320,7 @@ fn dashboard() -> Result<()> {
     capture("actions", 1140, 740);
     menu.popdown();
     pump(250);
+    menus::check(&a, &alpine, &pump);
     a.preferences();
     pump(400);
     let dialog = gtk::Window::list_toplevels()
@@ -337,6 +371,15 @@ fn dashboard() -> Result<()> {
                     .find_map(|w| w.downcast::<gtk::Switch>().ok())
                     .unwrap();
                 toggle.set_active(true);
+            }
+            if page == "Network" {
+                let port = s.listen_addr().unwrap().port().to_string();
+                assert!(
+                    descendants(&settings.visible_child().unwrap())
+                        .iter()
+                        .filter_map(|w| w.downcast_ref::<Label>())
+                        .any(|l| l.text().contains(&port) && l.text().contains("TCP"))
+                );
             }
             pump(400);
             let name = if narrow {
@@ -421,6 +464,7 @@ fn dashboard() -> Result<()> {
         if kind == "details" {
             assert!(!widgets().iter().any(|w| w.has_css_class("filebox")));
             tab("Files");
+            capture("files", popup.width() + 10, popup.height() + 10);
         }
         let filebox = widgets()
             .into_iter()
@@ -452,12 +496,23 @@ fn dashboard() -> Result<()> {
         }
         if kind == "details" {
             tab("Peers");
+            pump(1250);
+            capture("peers", popup.width() + 10, popup.height() + 10);
             assert!(
                 widgets()
                     .iter()
                     .filter_map(|w| w.downcast_ref::<Label>())
                     .any(|l| l.is_mapped() && l.is_selectable() && !l.text().is_empty())
             );
+            tab("Trackers");
+            capture("trackers", popup.width() + 10, popup.height() + 10);
+            assert!(
+                widgets()
+                    .iter()
+                    .filter_map(|w| w.downcast_ref::<Button>())
+                    .any(|b| b.is_mapped() && b.label().as_deref() == Some("Use OpenTrackr…"))
+            );
+            assert!(a.cfg.borrow().opentrackr.is_empty());
         }
         popup.close();
         pump(250);
@@ -484,6 +539,53 @@ fn dashboard() -> Result<()> {
             .downcast::<gtk::ScrolledWindow>()
             .unwrap();
         let adj = scroll.hadjustment();
+        capture(
+            &format!("{kind}-compact"),
+            popup.width() + 10,
+            popup.height() + 10,
+        );
+        let assert_action_visible = || {
+            let action = popup.default_widget().expect("primary action");
+            let bounds = action.compute_bounds(&scroll).unwrap();
+            assert!(
+                action.is_mapped()
+                    && bounds.y() >= 0.
+                    && bounds.y() + bounds.height() <= scroll.height() as f32,
+                "primary action clipped in {kind}"
+            );
+        };
+        if matches!(kind, "add" | "create") {
+            assert_action_visible();
+        }
+        if kind == "add" {
+            let entry = descendants(popup.upcast_ref())
+                .into_iter()
+                .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+                .unwrap();
+            entry.set_text(&"a".repeat(40));
+            pump(250);
+            assert_action_visible();
+            capture("add-magnet", popup.width() + 10, popup.height() + 10);
+        }
+        if kind == "create" {
+            let widgets = descendants(popup.upcast_ref());
+            let entries: Vec<_> = widgets
+                .iter()
+                .filter_map(|w| w.downcast_ref::<gtk::Entry>())
+                .collect();
+            let create = widgets
+                .iter()
+                .filter_map(|w| w.downcast_ref::<Button>())
+                .find(|b| b.label().as_deref() == Some("Create torrent"))
+                .unwrap();
+            assert!(!create.is_sensitive());
+            entries[0].set_text("/tmp/source/");
+            assert_eq!(entries[1].text(), "/tmp/source.torrent");
+            assert!(create.is_sensitive());
+            entries[1].set_text("/tmp/custom.torrent");
+            entries[0].set_text("/tmp/other");
+            assert_eq!(entries[1].text(), "/tmp/custom.torrent");
+        }
         eprintln!(
             "{kind} {}x{} overflow {}",
             popup.width(),
@@ -534,8 +636,22 @@ fn dashboard() -> Result<()> {
     ))?;
     rt.block_on(seed.wait_until_initialized())?;
     let bare = magnet(&seed);
+    win.set_default_size(420, 610);
+    pump(250);
     a.lookup(bare.clone(), false)?;
     pump(300);
+    capture("lookup-narrow", 420, 610);
+    let shell = win.child().unwrap().downcast::<gtk::Overlay>().unwrap();
+    let scroll = shell
+        .child()
+        .unwrap()
+        .downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    let adj = scroll.hadjustment();
+    assert!(
+        adj.upper() <= adj.page_size() + 1.,
+        "failed lookup overflows narrow window"
+    );
     let action = || {
         a.lookups
             .first_child()
@@ -559,6 +675,8 @@ fn dashboard() -> Result<()> {
         .unwrap()
         .emit_clicked();
     assert!(a.pending.borrow().is_empty());
+    win.set_default_size(1100, 720);
+    pump(250);
     let link = format!("{}&x.pe={}", bare, peer.listen_addr().unwrap());
     a.lookup(link.clone(), true)?;
     a.lookup(link.clone(), true)?;
@@ -624,6 +742,54 @@ fn dashboard() -> Result<()> {
     a.refresh(false);
     pump(1500);
     capture("magnet-ready", 1100, 720);
+
+    // Keep these transfers unfinished and disconnected to make slot use
+    // deterministic. A manually paused transfer must never be auto-started.
+    for h in jobs(&s) {
+        if h.live().is_some() && !h.stats().finished {
+            rt.block_on(s.pause(&h))?;
+        }
+    }
+    let mut batch = Vec::new();
+    for i in 0..5 {
+        let path = root.join(format!("Queue test {i}"));
+        fs::write(&path, [i])?;
+        let meta = path.with_extension("torrent");
+        rt.block_on(create(path, meta.clone(), vec![]))?;
+        let r = rt.block_on(inspect(s.clone(), meta.display().to_string()))?;
+        let h = rt.block_on(add(
+            s.clone(),
+            Arc::new(r),
+            root.join("client"),
+            vec![0],
+            true,
+            false,
+        ))?;
+        rt.block_on(h.wait_until_initialized())?;
+        batch.push(h);
+    }
+    a.change(|cfg| {
+        cfg.slots = 1;
+        cfg.queue = batch.iter().map(|h| h.info_hash().as_string()).collect();
+    });
+    a.refresh(true);
+    pump(200);
+    assert!(batch[0].live().is_some());
+    assert!(batch[1..].iter().all(|h| h.is_paused()));
+    a.toggle(batch[0].clone());
+    pump(200);
+    assert!(batch[0].is_paused());
+    assert!(batch[1].live().is_some());
+    assert!(batch[2..].iter().all(|h| h.is_paused()));
+
+    // One refresh should fill every free slot, even between one-second ticks.
+    a.change(|cfg| cfg.slots = 0);
+    a.refresh(true);
+    pump(450);
+    assert!(batch[1..].iter().all(|h| h.live().is_some()));
+    assert!(batch[0].is_paused() && alpine.is_paused());
+    assert!(a.cfg.borrow().queue.is_empty());
+    assert!(Config::load()?.queue.is_empty());
     win.close();
     Ok(())
 }

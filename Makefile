@@ -1,6 +1,6 @@
 PREFIX ?= $(HOME)/.local
 
-.PHONY: build test gui-test perf-test install
+.PHONY: build test gui-test perf-test download-test install
 build:
 	cargo build --locked --release
 
@@ -9,6 +9,9 @@ test:
 	cargo clippy --locked --release --all-targets -- -D warnings
 	cargo fmt --check
 	desktop-file-validate share/flow.desktop
+
+download-test:
+	cargo test --locked --release download_benchmark -- --ignored --nocapture
 
 gui-test: GTK_TEST = dashboard
 perf-test: GTK_TEST = transfer_list_benchmark

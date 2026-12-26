@@ -25,3 +25,4 @@ strip = true
 
 [patch.crates-io]
 librqbit-dht = { path = "vendor/librqbit-dht" }
+librqbit = { path = "vendor/librqbit" }

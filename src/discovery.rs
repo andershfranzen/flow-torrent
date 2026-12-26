@@ -1,7 +1,16 @@
 use super::*;
 use librqbit::Magnet;
 
-const PUBLIC_TRACKER: &str = "udp://tracker.opentrackr.org:1337/announce";
+pub(super) fn tracker_consent() -> gtk::AlertDialog {
+    let prompt = gtk::AlertDialog::builder()
+        .message("Share this info hash with OpenTrackr?")
+        .detail("The public tracker at tracker.opentrackr.org will see your IP address and this torrent’s info hash. Flow will keep using this tracker for the transfer. Only use this for public torrents.")
+        .cancel_button(0)
+        .default_button(0)
+        .build();
+    prompt.set_buttons(&["Cancel", "Use tracker"]);
+    prompt
+}
 
 fn with_public_tracker(source: &str) -> Result<String> {
     let mut link = if source.starts_with("magnet:") {
@@ -11,6 +20,14 @@ fn with_public_tracker(source: &str) -> Result<String> {
     };
     link.query_pairs_mut().append_pair("tr", PUBLIC_TRACKER);
     Ok(link.into())
+}
+
+pub(super) fn adapt_lookup(row: &Panel, width: i32) {
+    // Reserve room for Retry and Dismiss even before a lookup finishes.
+    row.set_orientation(if width < 760 { Vertical } else { Horizontal });
+    if let Some(actions) = row.last_child().and_downcast::<Panel>() {
+        actions.set_orientation(if width < 490 { Vertical } else { Horizontal });
+    }
 }
 
 /// Each lookup owns its cancellation handle. Closing or editing the row drops
@@ -55,6 +72,7 @@ impl App {
         body.append(&heading);
         let status = label("Finding peers…", "mint");
         status.set_wrap(true);
+        status.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         body.append(&status);
         let note = label("", "dim");
         note.set_wrap(true);
@@ -62,17 +80,12 @@ impl App {
         body.append(&note);
         let actions = panel(false, 6);
         actions.set_valign(gtk::Align::Center);
-        if self.win.width() < 435 {
-            actions.set_orientation(Vertical)
-        }
         block.append(&actions);
-        block.set_orientation(if self.win.width() < 660 {
-            Vertical
-        } else {
-            Horizontal
-        });
+        adapt_lookup(&block, self.win.width());
         self.lookups.prepend(&block);
         self.refresh(false);
+        // A newly pasted magnet should be visible even from deep in a long list.
+        self.transfers.vadjustment().set_value(0.);
         fade(&block);
         let started = std::time::Instant::now();
         let session = self.session.clone();
@@ -117,13 +130,7 @@ impl App {
         let original = source.clone();
         let can_retry = active.clone();
         extra.connect_clicked(move |_| {
-            let confirm = gtk::AlertDialog::builder()
-                .message("Share this info hash with OpenTrackr?")
-                .detail("The public tracker at tracker.opentrackr.org will see your IP address and this torrent’s info hash. Flow will keep using this tracker for the transfer. Only use this for public torrents.")
-                .cancel_button(0)
-                .default_button(0)
-                .build();
-            confirm.set_buttons(&["Cancel", "Use tracker"]);
+            let confirm = tracker_consent();
             let app = app.clone();
             let original = original.clone();
             let dismiss = dismiss.clone();
@@ -242,6 +249,7 @@ impl App {
                     cancel.set_visible(false);
                     edit_button.set_visible(false);
                     status.set_label("Adding transfer…");
+                    note.set_label("File list verified. Preparing the selected files.");
                     let dest = default_destination(app.cfg.borrow().folder.clone(), &meta);
                     let files = meta
                         .only_files

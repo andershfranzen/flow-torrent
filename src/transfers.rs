@@ -20,6 +20,7 @@ pub(super) struct Row {
     bar: Meter,
     percent: Label,
     status: Label,
+    rates: Panel,
     speed: Label,
     time: Label,
     pub(super) toggle: Button,
@@ -48,12 +49,25 @@ impl Row {
         }
         self.stats
             .set_orientation(if width < 315 { Vertical } else { Horizontal });
-        self.speed.set_xalign(if width < 315 { 0. } else { 1. });
-        self.time.set_xalign(if width < 315 { 0. } else { 1. });
+        let inline = width < 315;
+        self.rates
+            .set_orientation(if inline { Horizontal } else { Vertical });
+        self.speed.set_hexpand(inline);
+        self.speed.set_xalign(if inline { 0. } else { 1. });
     }
     fn new(a: &Ui, h: &Job) -> Self {
         let base = panel(false, 15);
         base.add_css_class("row");
+        base.set_focusable(true);
+        let id = h.id();
+        let app = Rc::downgrade(a);
+        base.connect_has_focus_notify(move |row| {
+            if row.has_focus()
+                && let Some(app) = app.upgrade()
+            {
+                app.select(id);
+            }
+        });
         let badge = StatusIcon::new();
         let identity = panel(false, 12);
         flex(&identity);
@@ -90,14 +104,18 @@ impl Row {
         right.set_width_request(114);
         let speed = label("", "");
         let time = label("", "dim");
+        time.set_xalign(1.);
         right.append(&speed);
         right.append(&time);
         stats.append(&right);
         let click = gtk::GestureClick::new();
         let app = Rc::downgrade(a);
         let job = h.clone();
-        click.connect_released(move |_, n, _, _| {
+        click.connect_released(move |gesture, n, _, _| {
             let Some(app) = app.upgrade() else { return };
+            if let Some(row) = gesture.widget() {
+                row.grab_focus();
+            }
             app.select(job.id());
             if n == 2 {
                 app.details(job.clone())
@@ -117,10 +135,52 @@ impl Row {
         );
         actions.append(&toggle);
         let menu = transfer_menu(a, h);
-        let right_click = gtk::GestureClick::new();
-        right_click.set_button(3);
+        let app = Rc::downgrade(a);
+        menu.connect_active_notify(move |menu| {
+            if menu.is_active()
+                && let Some(app) = app.upgrade()
+            {
+                app.select(id);
+            }
+        });
+        let keys = gtk::EventControllerKey::new();
         let target = menu.clone();
-        right_click.connect_released(move |_, _, _, _| target.popup());
+        keys.connect_key_pressed(move |keys, key, _, mods| {
+            let mods = mods & gtk::accelerator_get_default_mod_mask();
+            if ((key == gdk::Key::Menu && mods.is_empty())
+                || (key == gdk::Key::F10 && mods == gdk::ModifierType::SHIFT_MASK))
+                && keys.widget().is_some_and(|row| row.has_focus())
+            {
+                target.popup();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        base.add_controller(keys);
+        let right_click = gtk::GestureClick::new();
+        right_click.set_button(gdk::BUTTON_SECONDARY);
+        let app = Rc::downgrade(a);
+        let job = h.clone();
+        right_click.connect_released(move |gesture, _, x, y| {
+            let (Some(app), Some(row)) = (app.upgrade(), gesture.widget()) else {
+                return;
+            };
+            row.grab_focus();
+            app.select(job.id());
+            // Gesture coordinates are local to the row, not the overflow button.
+            // Keep the button's own popover and its alignment independent.
+            let pop = transfer_popover(&app, &job);
+            pop.set_parent(&row);
+            pop.set_halign(gtk::Align::Start);
+            pop.set_pointing_to(Some(&gdk::Rectangle::new(
+                x.round() as i32,
+                y.round() as i32,
+                1,
+                1,
+            )));
+            pop.connect_closed(|pop| pop.unparent());
+            pop.popup();
+        });
         base.add_controller(right_click);
         actions.append(&menu);
         base.connect_map(fade);
@@ -142,6 +202,7 @@ impl Row {
             bar,
             percent,
             status,
+            rates: right,
             speed,
             time,
             toggle,
@@ -184,6 +245,8 @@ impl Row {
         }
         if ratio > 0. && ratio < 0.001 {
             self.percent.set_label("<0.1%");
+        } else if ratio >= 0.9995 && state.done < state.total {
+            self.percent.set_label("99.9%");
         } else {
             self.percent.set_label(&format!("{:.1}%", ratio * 100.));
         }
@@ -197,7 +260,7 @@ impl Row {
         let text = state.subtitle(&self.tag);
         self.sub.set_label(&text);
         self.sub.set_tooltip_text(Some(&text));
-        if state.paused {
+        if state.paused || state.error.is_some() {
             self.speed.set_label("—");
             self.time.set_label("");
         } else if state.finished {
@@ -222,6 +285,8 @@ impl Row {
                 "media-playback-stop-symbolic",
                 "Remove from queue and stay paused",
             )
+        } else if state.error.is_some() {
+            ("view-refresh-symbolic", "Retry")
         } else if state.paused {
             ("media-playback-start-symbolic", "Resume")
         } else {
@@ -387,7 +452,7 @@ impl App {
         }
     }
 
-    pub(super) fn refresh(self: &Ui, tick: bool) {
+    pub(super) fn refresh(self: &Ui, advance_queue: bool) {
         let cfg = self.cfg.borrow();
         let queue: HashMap<_, _> = cfg
             .queue
@@ -419,12 +484,12 @@ impl App {
                 *row = create_row();
             }
             let queued = queue.get(row.key.as_str()).copied();
-            if queued == Some(0) {
-                next = Some(h.clone());
-            }
             let st = summary_stats(h);
+            if queued == Some(0) {
+                next = Some((h.clone(), st.state));
+            }
             let live = st.live.is_some();
-            if tick
+            if advance_queue
                 && matches!(st.state, State::Live | State::Paused)
                 && row.finished.replace(st.finished) == Some(false)
                 && st.finished
@@ -472,11 +537,8 @@ impl App {
         let visible = order.len();
         self.reorder(&rows, order);
         drop(rows);
-        if tick {
-            self.nodes.set(responsive_nodes(&self.session));
-        }
         self.update_summary(&totals, count, visible, cfg.queue.len());
-        if tick
+        if advance_queue
             && !self.busy.get()
             && (cfg.slots == 0 || totals.active + totals.checking < cfg.slots)
             && let Some(key) = cfg.queue.first().cloned()
@@ -515,7 +577,7 @@ impl App {
         } = *totals;
         let pending = self.pending.borrow().len();
         self.list.set_visible(visible > 0);
-        self.empty.set_visible(visible == 0 && pending == 0);
+        self.update_empty(count, visible == 0 && pending == 0);
         self.metrics[2].set_label(&format!("{active} active"));
         self.metrics[3].set_label(&size(done));
         self.notes[0].set_label(&format!("{downloading} downloading"));
@@ -550,25 +612,49 @@ impl App {
         self.footer.set_label(&summary);
     }
 
-    fn start_next(self: &Ui, key: String, next: Option<Job>) {
-        if let Some(h) = next
-            && h.is_paused()
-        {
-            self.busy.set(true);
-            let s = self.session.clone();
-            let a = self.clone();
-            let task = tokio::spawn(async move { s.unpause(&h).await });
-            glib::spawn_future_local(async move {
-                let result = task.await;
-                a.busy.set(false);
-                a.change(|c| c.queue.retain(|k| k != &key));
-                if let Err(e) = result.map_err(anyhow::Error::from).and_then(|r| r) {
-                    error(&a.win, e)
+    fn start_next(self: &Ui, key: String, next: Option<(Job, State)>) {
+        self.busy.set(true);
+        let app = self.clone();
+        glib::spawn_future_local(async move {
+            if app.cfg.borrow().queue.first() != Some(&key) {
+                app.busy.set(false);
+                app.refresh(true);
+                return;
+            }
+            let result = match next {
+                Some((h, State::Initializing { paused: true })) => {
+                    // An unpause during an ongoing check can return success
+                    // while the original check still finishes paused. Recheck
+                    // slots and queue order once ready. The regular tick handles
+                    // longer checks, including a job removed in the meantime.
+                    let ready =
+                        tokio::time::timeout(Duration::from_secs(1), h.wait_until_initialized())
+                            .await;
+                    app.busy.set(false);
+                    if ready.is_ok() {
+                        app.refresh(true);
+                    }
+                    return;
                 }
-            });
-        } else {
-            self.change(|c| c.queue.retain(|k| k != &key));
-            self.notify("Removed from queue");
-        }
+                Some((h, State::Paused)) => {
+                    let s = app.session.clone();
+                    tokio::spawn(async move { s.unpause(&h).await })
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|r| r)
+                }
+                // Drop stale entries if the job is missing, failed or already running.
+                _ => Ok(()),
+            };
+            app.busy.set(false);
+            if let Err(e) = result {
+                error(&app.win, e);
+            }
+            // Advance serially with current slot usage, without waiting for
+            // the next timer or recursing on a run of stale entries.
+            if app.change(|c| c.queue.retain(|k| k != &key)) {
+                app.refresh(true);
+            }
+        });
     }
 }

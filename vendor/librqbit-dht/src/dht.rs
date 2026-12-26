@@ -30,7 +30,7 @@ use futures::{
 
 use leaky_bucket::RateLimiter;
 use librqbit_core::{
-    compact_ip::{CompactSerialize, CompactSerializeFixedLen},
+    compact_ip::{CompactSerialize, CompactSerializeFixedLen, CompactSocketAddr},
     crate_version,
     hash_id::Id20,
     peer_id::generate_azereus_style,
@@ -215,7 +215,6 @@ struct RecursiveRequest<C: RecursiveRequestCallbacks> {
     request: Request,
     dht: Arc<DhtState>,
     useful_nodes: RwLock<Vec<MaybeUsefulNode>>,
-    peer_tx: tokio::sync::mpsc::UnboundedSender<SocketAddr>,
     node_tx: tokio::sync::mpsc::UnboundedSender<(Option<Id20>, SocketAddr, usize)>,
     callbacks: C,
 }
@@ -238,7 +237,6 @@ impl RequestPeersStream {
                 request: Request::GetPeers(info_hash),
                 dht,
                 useful_nodes: RwLock::new(Vec::new()),
-                peer_tx,
                 node_tx,
                 callbacks: RecursiveRequestCallbacksGetPeers {
                     min_distance_to_announce: Id20::from_str(
@@ -248,7 +246,7 @@ impl RequestPeersStream {
                     announce_port,
                 },
             });
-            rp.request_peers_forever(node_rx, is_v4)
+            rp.request_peers_forever(node_rx, peer_tx, is_v4)
         };
 
         let v4 = make(true, dht.clone(), peer_tx.clone());
@@ -295,7 +293,6 @@ impl RecursiveRequest<RecursiveRequestCallbacksFindNodes> {
             dht,
             useful_nodes_limit: 8,
             useful_nodes: RwLock::new(Vec::new()),
-            peer_tx: unbounded_channel().0,
             node_tx,
             callbacks: RecursiveRequestCallbacksFindNodes {},
         };
@@ -362,6 +359,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
     fn request_peers_forever(
         self: &Arc<Self>,
         mut node_rx: tokio::sync::mpsc::UnboundedReceiver<(Option<Id20>, SocketAddr, usize)>,
+        peer_tx: UnboundedSender<SocketAddr>,
         is_v4: bool,
     ) -> tokio::task::JoinHandle<()> {
         let this = self.clone();
@@ -372,27 +370,36 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
                 let mut retry = Duration::from_secs(5);
                 let mut next_refresh = now() + Duration::from_secs(8);
                 let mut needs_refresh = true;
+                let mut round = 0usize;
                 loop {
                     // Start a fresh search on retry, even if the previous closest
                     // nodes were silent. Bootstrap can still be running here.
                     this.useful_nodes.write().clear();
-                    let mut roots = 0;
+                    let mut roots = this.get_peers_root(is_v4, round);
                     if needs_refresh
                         && now() >= next_refresh
                         && (is_v4 || this.dht.routing_table_v6.read().len() > 0)
                     {
                         next_refresh = now() + REQUERY_INTERVAL;
-                        roots = this.fresh_roots(is_v4).await;
+                        let fresh = this.fresh_roots(is_v4).await;
+                        // Keep two cached paths even when refreshing the rest.
+                        let pos = roots.len().min(2);
+                        roots.splice(pos..pos, fresh);
+                        roots.truncate(8);
                     }
-                    if roots == 0 {
-                        roots = this.get_peers_root(is_v4)?;
-                    }
-                    if roots == 0 {
+                    if roots.is_empty() {
                         tokio::time::sleep(Duration::from_secs(1)).await;
                         continue;
                     }
+                    round = round.wrapping_add(1);
                     let mut queue = BTreeSet::new();
+                    // Start with two close contacts and one alternate. Once the first
+                    // three are in flight, prioritize referrals over backup roots.
+                    for (i, (id, addr)) in roots.into_iter().enumerate() {
+                        queue.insert((i >= 3, id.distance(&this.info_hash), id, addr, 0));
+                    }
                     let mut asked = HashSet::new();
+                    let mut peers = HashSet::new();
                     let round_start = now();
                     let mut requests = FuturesUnordered::new();
                     loop {
@@ -420,16 +427,30 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
                                 requests.push(this.request_one(Some(id), addr, depth));
                             }
                         }
-                        if requests.next().await.is_none() {
+                        let Some(result) = requests.next().await else {
                             break;
+                        };
+                        // Include replies from the initial roots, which aren't
+                        // necessarily in useful_nodes. A new round can retry an
+                        // address, but duplicate answers shouldn't fill the queue.
+                        if let Ok(values) = result {
+                            for peer in values {
+                                if peers.insert(peer.0) {
+                                    peer_tx.send(peer.0).map_err(|_| Error::ReceiverDead)?;
+                                }
+                            }
                         }
                     }
-                    let found = this.useful_nodes.read().iter().any(|n| n.returned_peers);
-                    // A peer address alone does not mean metadata was retrieved.
-                    let found = found && this.dht.observer(this.info_hash).is_none();
-                    needs_refresh = !found;
-                    tokio::time::sleep(if found { REQUERY_INTERVAL } else { retry }).await;
-                    retry = if found {
+                    // One or two addresses can be stale or unreachable. Give sparse
+                    // results the same bounded recovery as unresolved metadata.
+                    needs_refresh = peers.len() < 8 || this.dht.observer(this.info_hash).is_some();
+                    tokio::time::sleep(if needs_refresh {
+                        retry
+                    } else {
+                        REQUERY_INTERVAL
+                    })
+                    .await;
+                    retry = if !needs_refresh {
                         Duration::from_secs(5)
                     } else {
                         (retry * 2).min(REQUERY_INTERVAL)
@@ -442,7 +463,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
     // A cached table can keep returning the same unresponsive contacts.
     // Ask a configured bootstrap node for new referrals using our node ID,
     // keeping the torrent hash out of the bootstrap request.
-    async fn fresh_roots(&self, is_v4: bool) -> usize {
+    async fn fresh_roots(&self, is_v4: bool) -> Vec<(Id20, SocketAddr)> {
         if let Some(progress) = self.dht.observer(self.info_hash) {
             progress.refreshes.fetch_add(1, Ordering::Relaxed);
         }
@@ -467,8 +488,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
         let search = async {
             while let Some(response) = queries.next().await {
                 let Some(reply) = response else { continue };
-                let mut count = 0;
-                for node in reply
+                let mut roots: Vec<_> = reply
                     .nodes
                     .iter()
                     .flat_map(|n| n.iter().map(|n| n.as_socketaddr()))
@@ -480,46 +500,45 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
                     )
                     .filter(|n| n.addr.is_ipv4() == is_v4)
                     .take(8)
-                {
-                    if self.node_tx.send((Some(node.id), node.addr, 0)).is_ok() {
-                        count += 1;
-                    }
-                }
-                if count > 0 {
-                    return count;
+                    .map(|node| (node.id, node.addr))
+                    .collect();
+                if !roots.is_empty() {
+                    roots.sort_unstable_by_key(|(id, _)| id.distance(&self.info_hash));
+                    return roots;
                 }
             }
-            0
+            Vec::new()
         };
         tokio::time::timeout(Duration::from_secs(4), search)
             .await
-            .unwrap_or(0)
+            .unwrap_or_default()
     }
 
-    fn get_peers_root(&self, is_v4: bool) -> crate::Result<usize> {
-        let mut count = 0;
+    fn get_peers_root(&self, is_v4: bool, round: usize) -> Vec<(Id20, SocketAddr)> {
         let table = if is_v4 {
             &self.dht.routing_table_v4
         } else {
             &self.dht.routing_table_v6
         };
-        for (id, addr) in table
-            .read()
-            .sorted_by_distance_from(self.info_hash, now())
-            .iter()
-            .filter(|n| !matches!(n.status(now()), NodeStatus::Bad))
-            .map(|n| (n.id(), n.addr()))
-            .take(8)
-        {
-            count += 1;
-            self.node_tx
-                .send((Some(id), addr, 0))
-                .ok()
-                .ok_or(Error::DhtDead)?;
-        }
-
-        Ok(count)
+        cached_roots(&table.read(), self.info_hash, round)
     }
+}
+
+fn cached_roots(table: &RoutingTable, target: Id20, round: usize) -> Vec<(Id20, SocketAddr)> {
+    let at = now();
+    let mut nodes = table.sorted_by_distance_from(target, at);
+    nodes.retain(|n| !matches!(n.status(at), NodeStatus::Bad));
+    // A chain of referrals can exhaust the round before backup roots get a
+    // turn. Rotate the third slot across every usable routing table entry.
+    if nodes.len() > 3 {
+        let alternate = 2 + round % (nodes.len() - 2);
+        nodes.swap(2, alternate);
+    }
+    nodes
+        .into_iter()
+        .take(8)
+        .map(|n| (n.id(), n.addr()))
+        .collect()
 }
 
 impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
@@ -528,7 +547,7 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
         id: Option<Id20>,
         addr: SocketAddr,
         depth: usize,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<Vec<CompactSocketAddr>> {
         if let Some(id) = id {
             self.callbacks.on_request_start(self, id, addr);
         }
@@ -555,12 +574,6 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
                 return Err(e);
             }
         };
-
-        if let Some(peers) = response.values {
-            for peer in peers {
-                self.peer_tx.send(peer.0).ok().ok_or(Error::ReceiverDead)?;
-            }
-        }
 
         let node_it = response
             .nodes
@@ -595,7 +608,7 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
                     .ok_or(Error::ReceiverDead)?;
             }
         }
-        Ok(())
+        Ok(response.values.unwrap_or_default())
     }
 
     fn mark_node_error(&self, addr: SocketAddr) -> bool {
@@ -1603,11 +1616,12 @@ mod tests {
     use bencode::ByteBufOwned;
     use tokio::net::UdpSocket;
 
-    use super::{DhtConfig, DhtState};
+    use super::{DhtConfig, DhtState, Id20, RoutingTable, cached_roots};
     use crate::{
         Dht,
         bprotocol::{self, MessageKind},
     };
+    use futures::StreamExt;
 
     async fn start_dht(bootstrap_addr: SocketAddr) -> Dht {
         DhtState::with_config(DhtConfig {
@@ -1617,6 +1631,66 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[test]
+    fn alternate_roots_rotate_beyond_nearest_eight() {
+        let id = Id20::new([0; 20]);
+        let mut table = RoutingTable::new(id, None);
+        for n in 1..=12 {
+            table.add_node(Id20::new([n; 20]), (Ipv4Addr::LOCALHOST, n as u16).into());
+        }
+        let first = cached_roots(&table, id, 0);
+        assert_eq!(first.len(), 8);
+        for round in 0..10 {
+            let roots = cached_roots(&table, id, round);
+            assert_eq!(roots[..2], first[..2]);
+            assert_eq!(roots[2].1.port(), 3 + round as u16);
+        }
+        assert_eq!(cached_roots(&table, id, 10), first);
+    }
+
+    /// The cached root sends eight copies of a single address. Its second
+    /// answer reveals a different peer. The stream should deliver exactly
+    /// those two peers without waiting a full minute.
+    #[tokio::test]
+    async fn sparse_root_retries_and_deduplicates() {
+        let bootstrap = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let root = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let dht = start_dht(bootstrap.local_addr().unwrap()).await;
+        let id = Id20::new([1; 20]);
+        dht.routing_table_v4
+            .write()
+            .add_node(id, root.local_addr().unwrap());
+        let mut peers = dht.get_peers(Id20::new([2; 20]), None);
+        tokio::time::timeout(Duration::from_secs(9), async {
+            for port in [9001, 9002] {
+                let mut buf = [0; 1024];
+                let (len, from) = root.recv_from(&mut buf).await.unwrap();
+                let req = bprotocol::deserialize_message::<ByteBufOwned>(&buf[..len]).unwrap();
+                assert!(matches!(req.kind, MessageKind::GetPeersRequest(_)));
+                let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                let mut reply = Vec::new();
+                bprotocol::serialize_message(
+                    &mut reply,
+                    req.transaction_id,
+                    None,
+                    None,
+                    MessageKind::Response(bprotocol::Response {
+                        id,
+                        values: Some(vec![addr.into(); 8]),
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+                root.send_to(&reply, from).await.unwrap();
+                assert_eq!(peers.next().await, Some(addr));
+            }
+        })
+        .await
+        .expect("sparse discovery stalled");
+        drop(peers);
+        dht.cancellation_token().cancel();
     }
 
     async fn assert_answers_ping(dht: &Dht) {

@@ -82,8 +82,8 @@ flow create ./MyFolder ./MyFolder.torrent
 
 Try a [Linux distribution torrent](https://archlinux.org/download/), resize the window or put your usual queue through its paces. If something gets in the way, [open an issue](https://github.com/andershfranzen/flow-torrent/issues/new) with your distro, desktop environment and steps to reproduce it. Please redact private tracker URLs, IP addresses and personal paths from screenshots.
 
-[Known limitations](docs/guide.md#compatibility) · [Testing and benchmarks](docs/guide.md#verification) · [DHT implementation notes](vendor/librqbit-dht/README.md)
+[Known limitations](docs/guide.md#compatibility) · [Testing and benchmarks](docs/guide.md#verification) · [Download engine notes](vendor/librqbit/README.md#flow-patch) · [DHT implementation notes](vendor/librqbit-dht/README.md)
 
 ## License
 
-Flow is available under the [MIT License](LICENSE). The vendored librqbit-dht crate remains under the [Apache License 2.0](vendor/librqbit-dht/LICENSE).
+Flow is available under the [MIT License](LICENSE). The vendored [librqbit](vendor/librqbit/LICENSE) and [librqbit-dht](vendor/librqbit-dht/LICENSE) crates remain under the Apache License 2.0.

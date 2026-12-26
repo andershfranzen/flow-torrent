@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use librqbit::{limits::LimitsConfig, spawn_utils::BlockingSpawner, *};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     io::{BufWriter, ErrorKind, Write},
     num::NonZeroU32,
@@ -12,6 +12,24 @@ use std::{
 };
 
 pub type Job = Arc<ManagedTorrent>;
+pub const PUBLIC_TRACKER: &str = "udp://tracker.opentrackr.org:1337/announce";
+
+pub fn can_add_public_tracker(h: &ManagedTorrent) -> bool {
+    h.with_metadata(|m| !m.info.info().private).unwrap_or(false)
+        && !h
+            .shared()
+            .trackers
+            .iter()
+            .any(|url| url.as_str() == PUBLIC_TRACKER)
+}
+
+pub fn use_public_tracker(h: &ManagedTorrent, enabled: bool) -> Result<()> {
+    let url = enabled
+        .then(|| url::Url::parse(PUBLIC_TRACKER))
+        .transpose()?;
+    h.set_extra_tracker(url)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -26,6 +44,8 @@ pub struct Config {
     pub utp: bool,
     pub interface: String,
     pub tags: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub opentrackr: BTreeSet<String>,
     pub slots: usize,
     pub queue: Vec<String>,
     pub watch: String,
@@ -53,6 +73,7 @@ impl Default for Config {
             upnp: false,
             interface: String::new(),
             tags: Default::default(),
+            opentrackr: BTreeSet::new(),
             slots: 0,
             queue: vec![],
             watch: String::new(),
@@ -127,9 +148,9 @@ impl Config {
     fn connections() -> ConnectionOptions {
         ConnectionOptions {
             peer_opts: Some(PeerConnectionOptions {
-                // Keep up to 7.8 MiB in flight on high-latency links. The
-                // engine still honors each peer's smaller advertised reqq.
-                max_request_window: Some(500),
+                // The engine starts at 500 blocks and scales up only when
+                // the peer advertises a larger queue and delivers fast enough.
+                max_request_window: Some(1024),
                 ..Default::default()
             }),
             ..Default::default()
@@ -142,7 +163,7 @@ impl Config {
         if self.utp {
             listen.mode = ListenerMode::TcpAndUtp
         }
-        Session::new_with_opts(
+        let session = Session::new_with_opts(
             self.folder.clone(),
             SessionOptions {
                 persistence: Some(SessionPersistenceConfig::Json {
@@ -177,7 +198,17 @@ impl Config {
                 ..Default::default()
             },
         )
-        .await
+        .await?;
+        if !self.opentrackr.is_empty() {
+            for h in jobs(&session) {
+                if self.opentrackr.contains(&h.info_hash().as_string())
+                    && can_add_public_tracker(&h)
+                {
+                    use_public_tracker(&h, true)?;
+                }
+            }
+        }
+        Ok(session)
     }
 }
 pub fn responsive_nodes(session: &Session) -> Option<(usize, usize)> {
@@ -428,15 +459,28 @@ pub fn eta(bytes: u64, speed: u64) -> String {
         return "—".into();
     }
     let t = bytes.div_ceil(speed);
-    if t >= 3600 {
+    if t >= 86_400 {
+        format!("{}d {}h", t / 86_400, t / 3600 % 24)
+    } else if t >= 3600 {
         format!("{}h {}m", t / 3600, t / 60 % 60)
-    } else {
+    } else if t >= 60 {
         format!("{}m {}s", t / 60, t % 60)
+    } else {
+        format!("{t}s")
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn time_remaining_uses_the_two_largest_units() {
+        assert_eq!(eta(1024, 0), "—");
+        assert_eq!(eta(61, 2), "31s");
+        assert_eq!(eta(123, 2), "1m 2s");
+        assert_eq!(eta(3660, 1), "1h 1m");
+        assert_eq!(eta(90_000, 1), "1d 1h");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn selective_download_and_existing_files() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -830,6 +874,12 @@ mod tests {
         let start = std::time::Instant::now();
         client.unpause(&h).await?;
         tokio::time::timeout(Duration::from_secs(20), h.wait_until_completed()).await??;
+        let received = seed.stats_snapshot().counters;
+        if seed_mode.tcp_enabled() {
+            assert!(received.incoming_tcp > 0);
+        } else {
+            assert!(received.incoming_utp > 0);
+        }
         eprintln!("8 MiB loopback {:?}", start.elapsed());
         assert_eq!(fs::read(dest.join("sample.bin"))?, bytes);
         client.pause(&h).await?;
@@ -845,3 +895,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod download_test;

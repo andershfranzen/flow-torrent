@@ -11,16 +11,23 @@ The global rate limiter defaults to six queries per second with a burst
 of three. Bootstrap follows two referrals per seed to leave capacity for
 peer lookups. Each address family searches by XOR distance, with at most
 three concurrent requests and 32 unique destinations per round. Successful
-responses update the routing table. Unsuccessful searches back off from
-five to sixty seconds. Cancelling discovery removes pending transactions.
+responses update the routing table. Cancelling discovery removes pending
+transactions.
 
-Run the Flow test trackerless_magnet_follows_deep_referrals before updating
-or removing the patch. It uses only local UDP nodes and a local TCP seeder.
-
+Each round starts with two nearby contacts and rotates the third across
+other usable entries. Flow forwards each distinct peer address once per
+round, including replies from the initial contacts. Fewer than eight
+distinct addresses, or a pending metadata lookup, trigger retries starting
+at five seconds and doubling to a minute. Other searches wait a minute.
 
 Failed contacts are pruned on load and skipped when choosing roots.
 A stalled search can refresh roots once per minute through the configured
 bootstrap servers using find_node with the local node ID. The lookup card
 observes reply and unique address counts only while the lookup is pending.
-The trackerless_magnet_recovers_without_cached_contacts test covers
-recovery from an empty bootstrap response without any public network.
+
+Run the Flow tests `trackerless_magnet_follows_deep_referrals` and
+`trackerless_magnet_recovers_without_cached_contacts` before updating the
+patch. They use local UDP nodes and a local TCP seeder. The DHT crate's
+`alternate_roots_rotate_beyond_nearest_eight` and
+`sparse_root_retries_and_deduplicates` tests cover alternate paths and
+repeated peer addresses.
