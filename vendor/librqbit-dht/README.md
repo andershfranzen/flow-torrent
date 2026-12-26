@@ -18,6 +18,11 @@ Run the Flow test trackerless_magnet_follows_deep_referrals before updating
 or removing the patch. It uses only local UDP nodes and a local TCP seeder.
 
 
+Lookups without usable contacts wait for a new or recovered contact in
+their own address family. A one-second timeout still checks the bootstrap
+refresh deadline when the table remains empty. The routing table test
+`new_and_recovered_contacts_wake_only_their_own_table` covers the wakeup.
+
 Failed contacts are pruned on load and skipped when choosing roots.
 A stalled search can refresh roots once per minute through the configured
 bootstrap servers using find_node with the local node ID. The lookup card

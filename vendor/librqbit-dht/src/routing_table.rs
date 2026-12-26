@@ -1,9 +1,10 @@
-// Modified by Flow to drop failed cached nodes and count replacements correctly.
-use std::{net::SocketAddr, time::Instant};
+// Modified by Flow to prune failed nodes, count replacements and wake waiting lookups.
+use std::{net::SocketAddr, sync::Arc, time::Instant};
 
 use librqbit_core::hash_id::Id20;
 use rand::Rng;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
+use tokio::sync::Notify;
 use tracing::{debug, trace};
 
 use crate::INACTIVITY_TIMEOUT;
@@ -469,12 +470,26 @@ impl RoutingTableNode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct RoutingTable {
     #[serde(serialize_with = "crate::utils::serialize_id20")]
     id: Id20,
     size: usize,
     buckets: BucketTree,
+    #[serde(skip)]
+    pub(crate) contact_available: Arc<Notify>,
+}
+
+impl Clone for RoutingTable {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            size: self.size,
+            buckets: self.buckets.clone(),
+            // Copies have independent contacts and waiters.
+            contact_available: Default::default(),
+        }
+    }
 }
 
 impl RoutingTable {
@@ -485,6 +500,7 @@ impl RoutingTable {
             id,
             buckets: BucketTree::new(max_size.unwrap_or(Self::DEFAULT_MAX_SIZE)),
             size: 0,
+            contact_available: Default::default(),
         }
     }
     pub fn id(&self) -> Id20 {
@@ -534,6 +550,9 @@ impl RoutingTable {
         if matches!(res, InsertResult::Added) {
             self.size += 1;
         }
+        if matches!(res, InsertResult::Added | InsertResult::ReplacedBad(_)) {
+            self.contact_available.notify_waiters();
+        }
         res
     }
     pub fn mark_outgoing_request(&mut self, id: &Id20, now: Instant) -> bool {
@@ -550,7 +569,11 @@ impl RoutingTable {
             Some(r) => r,
             None => return false,
         };
+        let was_bad = matches!(r.status(now), NodeStatus::Bad);
         r.mark_response(now);
+        if was_bad {
+            self.contact_available.notify_waiters();
+        }
         true
     }
 
@@ -588,6 +611,35 @@ mod tests {
     use crate::routing_table::compute_split_start_end;
 
     use super::{RoutingTable, generate_random_id};
+
+    #[test]
+    fn new_and_recovered_contacts_wake_only_their_own_table() {
+        use futures::FutureExt;
+
+        let mut table = RoutingTable::new(Id20::new([0; 20]), None);
+        let other = table.clone();
+        let id = Id20::new([1; 20]);
+        let addr = "127.0.0.1:6881".parse().unwrap();
+        // The writer can run before either lookup has polled its future.
+        let first = table.contact_available.clone().notified_owned();
+        let second = table.contact_available.clone().notified_owned();
+        let unrelated = other.contact_available.notified();
+        table.add_node(id, addr);
+        assert!(first.now_or_never().is_some());
+        assert!(second.now_or_never().is_some());
+        assert!(unrelated.now_or_never().is_none());
+
+        let repeated = table.contact_available.clone().notified_owned();
+        table.add_node(id, addr);
+        table.mark_response(&id, Instant::now());
+        assert!(repeated.now_or_never().is_none());
+
+        table.mark_error(&id);
+        table.mark_error(&id);
+        let recovered = table.contact_available.clone().notified_owned();
+        table.mark_response(&id, Instant::now());
+        assert!(recovered.now_or_never().is_some());
+    }
 
     #[test]
     fn compute_split_start_end_root() {
