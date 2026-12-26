@@ -612,6 +612,149 @@ mod tests {
         .await
     }
 
+    async fn seed_saved_job(client: &Arc<Session>, folder: &Path, name: &str) -> Result<Job> {
+        let path = folder.join(name);
+        fs::write(&path, name)?;
+        let file = path.with_extension("torrent");
+        create(path, file.clone(), vec![]).await?;
+        let meta = inspect(client.clone(), file.display().to_string()).await?;
+        let job = add(
+            client.clone(),
+            Arc::new(meta),
+            folder.to_owned(),
+            vec![0],
+            true,
+            true,
+        )
+        .await?;
+        job.wait_until_initialized().await?;
+        Ok(job)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn json_duplicate_removal_preserves_shared_cache() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let db = dir.join("session");
+        let json = db.join("session.json");
+        let client = persistent_session(dir, dir).await?;
+        let h = seed_saved_job(&client, dir, "shared").await?;
+        let cache = db.join(format!("{}.torrent", h.info_hash().as_string()));
+        let bits = cache.with_extension("bitv");
+        let original = fs::read(&cache)?;
+        let bitfield = fs::read(&bits)?;
+        let id = h.id();
+        client.stop().await;
+        drop(h);
+        drop(client);
+
+        let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&json)?)?;
+        saved["torrents"]["99"] = saved["torrents"][id.to_string()].clone();
+        fs::write(&json, serde_json::to_vec(&saved)?)?;
+        let client = persistent_session(dir, dir).await?;
+        let h = jobs(&client).pop().context("missing shared job")?;
+        h.wait_until_initialized().await?;
+        let remaining = if h.id() == id { 99 } else { id };
+        client.delete(h.id().into(), false).await?;
+        assert!(cache.exists() && bits.exists(), "deleted shared metadata");
+        assert_eq!(fs::read(&cache)?, original);
+        assert_eq!(fs::read(&bits)?, bitfield);
+        client.stop().await;
+        drop(h);
+        drop(client);
+
+        let client = persistent_session(dir, dir).await?;
+        let h = client.get(remaining.into()).context("lost surviving row")?;
+        h.wait_until_initialized().await?;
+        assert!(h.stats().finished);
+        client.delete(remaining.into(), false).await?;
+        assert!(!cache.exists() && !bits.exists());
+        assert_eq!(fs::read(dir.join("shared"))?, b"shared");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn json_failed_delete_keeps_payload_and_saved_job() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let client = persistent_session(dir, dir).await?;
+        let h = seed_saved_job(&client, dir, "keep").await?;
+        let other = seed_saved_job(&client, dir, "other").await?;
+        let tmp = dir.join("session/session.json.tmp");
+        fs::create_dir(&tmp)?;
+        let result = client.delete(h.id().into(), true).await;
+        fs::remove_dir(tmp)?;
+        assert!(result.is_err());
+        assert!(client.get(h.id().into()).is_some());
+        assert_eq!(fs::read(dir.join("keep"))?, b"keep");
+        client.unpause(&other).await?;
+        client.stop().await;
+        drop(client);
+        let client = persistent_session(dir, dir).await?;
+        let restored = client
+            .get(h.id().into())
+            .context("lost job after failed delete")?;
+        restored.wait_until_initialized().await?;
+        assert_eq!(fs::read(dir.join("keep"))?, b"keep");
+        client.delete(restored.info_hash().into(), true).await?;
+        assert!(!dir.join("keep").exists());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn json_failed_repair_does_not_replace_saved_settings() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let client = persistent_session(dir, dir).await?;
+        let h = seed_saved_job(&client, dir, "repair").await?;
+        let cache = dir
+            .join("session")
+            .join(format!("{}.torrent", h.info_hash().as_string()));
+        let id = h.id().to_string();
+        seed_saved_job(&client, dir, "other").await?;
+        client.stop().await;
+        drop(h);
+        drop(client);
+
+        fs::write(&cache, b"broken")?;
+        let client = persistent_session(dir, dir).await?;
+        let json = dir.join("session/session.json");
+        let saved = || -> Result<serde_json::Value> {
+            let rows: serde_json::Value = serde_json::from_slice(&fs::read(&json)?)?;
+            Ok(rows["torrents"][&id].clone())
+        };
+        let before = saved()?;
+        let file = dir.join("repair.torrent");
+        let meta = inspect(client.clone(), file.display().to_string()).await?;
+        let tmp = json.with_extension("json.tmp");
+        fs::create_dir(&tmp)?;
+        assert!(
+            add(
+                client.clone(),
+                Arc::new(meta),
+                dir.join("new"),
+                vec![0],
+                true,
+                false
+            )
+            .await
+            .is_err()
+        );
+        fs::remove_dir(tmp)?;
+        let other = jobs(&client).pop().context("missing other job")?;
+        other.wait_until_initialized().await?;
+        client.unpause(&other).await?;
+        assert_eq!(saved()?, before);
+        assert_eq!(fs::read(cache)?, b"broken");
+        client.stop().await;
+        drop(client);
+        let client = persistent_session(dir, dir).await?;
+        assert_eq!(jobs(&client).len(), 1);
+        assert!(client.get(other.id().into()).is_some());
+        assert_eq!(fs::read(dir.join("repair"))?, b"repair");
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_adds_survive_restart() -> Result<()> {
         let root = tempfile::tempdir()?;

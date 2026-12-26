@@ -33,9 +33,10 @@ checks the decoded info hash before opening payload files. Matching entries
 using the default filesystem storage skip the redundant database and torrent
 file writes. A magnet recovered after a cache miss still saves its metadata.
 If restore could not load a job, adding valid metadata for the same hash
-reuses its JSON entry so a later deletion removes it completely.
-Run Flow's `json_restore_reuses_only_matching_torrent_files` and `local_swarm`
-tests when updating this patch.
+reuses its JSON entry. A failed JSON checkpoint rolls back a repair or removal
+before another save can include it. Deletion keeps the payload on checkpoint
+failure and retains shared cache files while another row references the hash.
+Run Flow's `json_` tests and `local_swarm` when updating this patch.
 
 ## Flow metadata handshake patch
 

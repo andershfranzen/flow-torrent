@@ -84,9 +84,8 @@ impl JsonSessionPersistenceStore {
         }
     }
 
-    async fn flush(&self) -> anyhow::Result<()> {
-        // we don't need the write lock technically, but we need to stop concurrent modifications
-        let db_content = self.db_content.write().await;
+    // The caller holds the write lock through the checkpoint and any rollback.
+    async fn flush(&self, db: &SerializedSessionDatabase) -> anyhow::Result<()> {
         let tmp_filename = format!("{}.tmp", self.db_filename.to_str().unwrap());
         let mut tmp = tokio::fs::OpenOptions::new()
             .create(true)
@@ -98,7 +97,7 @@ impl JsonSessionPersistenceStore {
         trace!(?tmp_filename, "opened temp file");
 
         let mut buf = Vec::new();
-        serde_json::to_writer(&mut buf, &*db_content).context("error serializing")?;
+        serde_json::to_writer(&mut buf, db).context("error serializing")?;
 
         trace!(?tmp_filename, "serialized DB as JSON");
         tmp.write_all(&buf)
@@ -134,6 +133,23 @@ impl JsonSessionPersistenceStore {
             .is_some_and(|current| std::sync::Arc::ptr_eq(&current, torrent))
     }
 
+    async fn write_cached_torrent(&self, torrent: &ManagedTorrentHandle) {
+        let Some(metadata) = torrent.metadata.load_full() else {
+            return;
+        };
+        if !metadata.torrent_bytes.is_empty() {
+            let path = self.torrent_bytes_filename(&torrent.info_hash());
+            let write = async {
+                let mut file = tokio::fs::File::create(&path).await?;
+                file.write_all(&metadata.torrent_bytes).await?;
+                file.flush().await
+            };
+            if let Err(e) = write.await {
+                warn!(error=?e, file=?path, "error writing torrent bytes");
+            }
+        }
+    }
+
     async fn update_db(
         &self,
         id: TorrentId,
@@ -148,36 +164,10 @@ impl JsonSessionPersistenceStore {
             bail!("storages other than FilesystemStorageFactory are not supported");
         }
 
-        let torrent_bytes = torrent
-            .metadata
-            .load()
-            .as_ref()
-            .map(|i| i.torrent_bytes.clone())
-            .unwrap_or_default();
-
-        if write_torrent_file && !torrent_bytes.is_empty() {
-            let torrent_bytes_file = self.torrent_bytes_filename(&torrent.info_hash());
-            match tokio::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&torrent_bytes_file)
-                .await
-            {
-                Ok(mut f) => {
-                    if let Err(e) = f.write_all(&torrent_bytes).await {
-                        warn!(error=?e, file=?torrent_bytes_file, "error writing torrent bytes")
-                    }
-                }
-                Err(e) => {
-                    warn!(error=?e, file=?torrent_bytes_file, "error opening torrent bytes file")
-                }
-            }
-        }
-
         // Take the snapshot after waiting for any concurrent checkpoint.
         let mut db = self.db_content.write().await;
-        if !write_torrent_file && !Self::still_managed(torrent) {
+        if !write_torrent_file && (!db.torrents.contains_key(&id) || !Self::still_managed(torrent))
+        {
             return Ok(());
         }
         let st = SerializedTorrent {
@@ -195,9 +185,30 @@ impl JsonSessionPersistenceStore {
             output_folder: torrent.shared().options.output_folder.clone(),
         };
 
-        db.torrents.insert(id, st);
-        drop(db);
-        self.flush().await?;
+        if !write_torrent_file {
+            // Keep pending metadata changes for the next checkpoint on error.
+            db.torrents.insert(id, st);
+            return self.flush(&db).await;
+        }
+
+        // Preserve the usual cache-first order for new jobs. For repairs,
+        // don't make a skipped row loadable with its old settings on failure.
+        let repairing = db.torrents.contains_key(&id);
+        if !repairing {
+            self.write_cached_torrent(torrent).await;
+        }
+        let previous = db.torrents.insert(id, st);
+        if let Err(e) = self.flush(&db).await {
+            if let Some(old) = previous {
+                db.torrents.insert(id, old);
+            } else {
+                db.torrents.remove(&id);
+            }
+            return Err(e);
+        }
+        if repairing {
+            self.write_cached_torrent(torrent).await;
+        }
 
         Ok(())
     }
@@ -291,12 +302,16 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
 
     async fn delete(&self, id: TorrentId) -> anyhow::Result<()> {
         debug!(?id, "attempting to delete");
-        // BIG NOTE: DO NOT inline this variable. Otherwise Rust doesn't drop the lock and it deadlocks
-        // when calling flush - because let bindings prolong the duration.
-        let removed = self.db_content.write().await.torrents.remove(&id);
-        if let Some(t) = removed {
-            debug!(?id, "deleted from in-memory db, flushing");
-            self.flush().await?;
+        let mut db = self.db_content.write().await;
+        if let Some(t) = db.torrents.remove(&id) {
+            if let Err(e) = self.flush(&db).await {
+                db.torrents.insert(id, t);
+                return Err(e);
+            }
+            // Older sessions can have multiple IDs sharing one hash's files.
+            if db.torrents.values().any(|row| row.info_hash == t.info_hash) {
+                return Ok(());
+            }
             for tf in [
                 self.torrent_bytes_filename(&t.info_hash),
                 self.bitv_filename(&t.info_hash),
@@ -371,8 +386,7 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
                 row.is_paused = torrent.is_paused();
             }
         }
-        drop(db);
-        self.flush().await
+        self.flush(&db).await
     }
 
     async fn update_metadata(
