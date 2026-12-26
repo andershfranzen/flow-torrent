@@ -727,6 +727,27 @@ fn transfer_list_benchmark() -> Result<()> {
         "mapped tag change: {refresh:?}, through paint: {:?}",
         changed.elapsed()
     );
+
+    // Change the badge and action on every mapped row, keeping jobs paused.
+    let mut queue = Vec::new();
+    for (action, icon) in [
+        ("clear", "media-playback-start-symbolic"),
+        ("restore", "media-playback-stop-symbolic"),
+    ] {
+        let start = Instant::now();
+        std::mem::swap(&mut queue, &mut a.cfg.borrow_mut().queue);
+        a.refresh(false);
+        let refresh = start.elapsed();
+        frame();
+        eprintln!(
+            "{action} queue: {refresh:?}, through paint: {:?}",
+            start.elapsed()
+        );
+        assert!(a.rows.borrow().values().all(|row| {
+            row.toggle.icon_name().as_deref() == Some(icon) && row.toggle.has_tooltip()
+        }));
+    }
+
     a.cfg.borrow_mut().tags.clear();
     for (query, expected) in [("", count), ("sample 12", matching), ("no matches", 0)] {
         a.query.set_text(query);
