@@ -17,6 +17,15 @@ The published archive has SHA-256
 Flow uses the published Cargo manifest, build script, source, resources and
 examples. The optional web UI is omitted.
 
+## Flow interrupted download patch
+
+In `src/torrent_state/live`, an outgoing peer's first error gets a short
+retry delay (400–600 ms) only for a transport disconnect after a requested
+chunk arrived and while the peer owned unfinished pieces. The normal
+backoff still applies on repeat failures, even if a verified piece reset
+that backoff. Run Flow's `interrupted_download_retries_promptly_only_once`
+and `local_swarm` tests when updating this patch.
+
 ## Flow bulk pause and resume patch
 
 Only the explicit bulk commands use `Session::set_paused_many`. JSON persistence
