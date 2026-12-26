@@ -2,7 +2,7 @@
   <img src="share/flow.svg" alt="" width="68" height="68">
 </p>
 <h1 align="center">Flow</h1>
-<p align="center"><strong>A native BitTorrent client for the Linux desktop</strong><br>
+<p align="center"><strong>A native BitTorrent client for Linux, macOS and Windows</strong><br>
 Built with Rust and GTK4. At home on a wide monitor or tucked beside your editor.</p>
 
 <p align="center">
@@ -34,7 +34,20 @@ Built with Rust and GTK4. At home on a wide monitor or tucked beside your editor
 
 ## Install Flow
 
-Flow is in early development. Build it from source with current stable Rust, GTK 4.12 or newer, OpenSSL development files, pkg-config, a C/C++ toolchain, CMake, Make and desktop-file-utils.
+Download the package for your system from [GitHub Releases](https://github.com/andershfranzen/flow-torrent/releases/latest). Open a terminal in your downloads folder for the Linux commands.
+
+| System | Installation |
+| --- | --- |
+| Ubuntu 24.04 x64 | Run `sudo apt install ./flow-torrent_0.1.2-1_amd64.deb`. |
+| Arch Linux and Omarchy x64 | Run `sudo pacman -U ./flow-torrent-0.1.2-1-x86_64.pkg.tar.zst`. |
+| macOS 26 on Apple Silicon | Extract the macOS ZIP and drag **Flow.app** to Applications. |
+| Windows x64 | Extract the Windows ZIP, keep its files together and run **Flow.exe**. |
+
+The macOS and Windows builds are experimental. The macOS app has an ad hoc signature and is not notarized. The Windows executable is unsigned. Your system may warn or block the first launch.
+
+### Build from source on Linux
+
+You’ll need current stable Rust, GTK 4.12 or newer, OpenSSL development files, pkg-config, a C/C++ toolchain, CMake, Make and desktop-file-utils.
 
 <details>
 <summary>Arch Linux dependencies</summary>
