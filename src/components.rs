@@ -65,6 +65,10 @@ pub const RATE_INTERVAL: Duration = Duration::from_millis(125);
 const RATE_WINDOW: Duration = Duration::from_millis(750);
 const HISTORY: Duration = Duration::from_secs(48);
 
+fn pixels_per_second(width: i32) -> f64 {
+    (width - 8).max(1) as f64 / HISTORY.as_secs_f64()
+}
+
 #[derive(Default)]
 pub struct Rates(VecDeque<(Instant, [u64; 2])>);
 
@@ -92,12 +96,13 @@ impl Rates {
 struct HistorySamples {
     values: VecDeque<(Instant, u64)>,
     peak: u64,
+    idle_since: Option<Instant>,
 }
 
 impl HistorySamples {
     // Update the scale at sample time, once for all animation frames.
-    fn push(&mut self, now: Instant, value: u64) -> bool {
-        let was_active = self.peak != 0;
+    fn push(&mut self, now: Instant, value: u64, width: i32) -> bool {
+        let old_peak = self.peak;
         let mut expired_peak = false;
         while let Some(&(at, old)) = self.values.front() {
             if now - at <= HISTORY + RATE_INTERVAL {
@@ -114,16 +119,30 @@ impl HistorySamples {
             // Keep a baseline for the next burst without animating a flat graph.
             self.values.clear();
         }
+        let redraw = if value != 0 || self.peak == 0 {
+            self.idle_since = None;
+            value != 0
+        } else {
+            // Interpolate down to the first zero. After that only the history
+            // scrolls. Compare both times at the current width after a resize.
+            let since = *self.idle_since.get_or_insert(now);
+            let scale = pixels_per_second(width);
+            let pixel = |at: Instant| (at.duration_since(since).as_secs_f64() * scale).floor();
+            since == now
+                || self
+                    .values
+                    .back()
+                    .is_some_and(|&(at, _)| pixel(at) != pixel(now))
+        };
         self.values.push_back((now, value));
-        was_active || self.peak != 0
+        redraw || old_peak != self.peak
     }
 
-    fn animating(&self) -> bool {
+    fn animating(&self, now: Instant) -> bool {
         self.peak > 0
-            && self
-                .values
-                .back()
-                .is_some_and(|&(at, _)| at.elapsed() < RATE_INTERVAL)
+            && self.values.back().is_some_and(|&(at, _)| {
+                now.duration_since(self.idle_since.unwrap_or(at)) < RATE_INTERVAL
+            })
     }
 }
 
@@ -169,7 +188,7 @@ impl History {
                 0.
             };
             let right = width - 4.;
-            let scale = (width - 8.).max(1.) / HISTORY.as_secs_f64();
+            let scale = pixels_per_second(w);
             let mut px = 0.;
             let mut py = baseline;
             c.move_to(px, py);
@@ -218,10 +237,11 @@ impl History {
         self.samples.borrow().values.len()
     }
     pub fn push(&self, now: Instant, value: u64) {
-        if !self.samples.borrow_mut().push(now, value) || self.animating.get() {
+        let width = self.widget.width();
+        if !self.samples.borrow_mut().push(now, value, width) || self.animating.get() {
             return;
         }
-        if !motion(&self.widget) {
+        if !self.samples.borrow().animating(now) || !motion(&self.widget) {
             self.widget.queue_draw();
             return;
         }
@@ -230,7 +250,7 @@ impl History {
         let active = self.animating.clone();
         self.widget.add_tick_callback(move |widget, _| {
             widget.queue_draw();
-            if !values.borrow().animating() || !motion(widget) {
+            if !values.borrow().animating(Instant::now()) || !motion(widget) {
                 active.set(false);
                 glib::ControlFlow::Break
             } else {
@@ -575,20 +595,47 @@ impl StatusIcon {
 mod rate_tests {
     use super::*;
     #[test]
+    fn history_finishes_interpolation_then_scrolls_by_pixel_until_traffic_resumes() {
+        let start = Instant::now();
+        let mut samples = HistorySamples::default();
+        assert!(samples.push(start, 100, 104));
+        let stop = start + RATE_INTERVAL;
+        assert!(samples.push(stop, 0, 104));
+        assert!(samples.animating(stop + RATE_INTERVAL / 2));
+        // At two pixels per second, four zero samples advance one pixel.
+        for i in 1..=4 {
+            let at = stop + RATE_INTERVAL * i;
+            assert_eq!(samples.push(at, 0, 104), i == 4);
+            assert!(!samples.animating(at));
+        }
+        // Resizing to eight pixels per second advances every sample.
+        assert!(samples.push(stop + RATE_INTERVAL * 5, 0, 392));
+        let resume = stop + RATE_INTERVAL * 6;
+        assert!(samples.push(resume, 25, 104));
+        assert!(samples.animating(resume));
+        assert!(!samples.animating(resume + RATE_INTERVAL));
+        assert_eq!(samples.values.len(), 8);
+    }
+
+    #[test]
     fn history_rescales_and_stops_after_the_last_nonzero_sample() {
         let start = Instant::now();
         let mut samples = HistorySamples::default();
-        assert!(!samples.push(start, 0));
-        assert!(samples.push(start + RATE_INTERVAL, 100));
-        assert!(samples.push(start + RATE_INTERVAL * 2, 50));
+        assert!(!samples.push(start, 0, 104));
+        assert!(samples.push(start + RATE_INTERVAL, 100, 104));
+        assert!(samples.push(start + RATE_INTERVAL * 2, 50, 104));
         assert_eq!(samples.peak, 100);
+        assert!(samples.push(start + RATE_INTERVAL * 5, 0, 104));
         let later = start + HISTORY + RATE_INTERVAL * 3;
-        assert!(samples.push(later, 0));
+        // All three samples fall in the same pixel. Both scale changes still repaint.
+        assert!(samples.push(later - RATE_INTERVAL, 0, 104));
+        assert_eq!(samples.peak, 100);
+        assert!(samples.push(later, 0, 104));
         assert_eq!(samples.peak, 50);
-        assert!(samples.push(later + RATE_INTERVAL, 0));
+        assert!(samples.push(later + RATE_INTERVAL, 0, 104));
         assert_eq!(samples.peak, 0);
-        assert!(!samples.animating());
-        assert!(!samples.push(later + RATE_INTERVAL * 2, 0));
+        assert!(!samples.animating(later + RATE_INTERVAL));
+        assert!(!samples.push(later + RATE_INTERVAL * 2, 0, 104));
         assert_eq!(samples.values.len(), 1);
     }
 

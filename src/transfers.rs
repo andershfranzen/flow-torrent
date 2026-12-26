@@ -411,6 +411,9 @@ impl App {
     }
 
     pub(super) fn refresh(self: &Ui, tick: bool) {
+        if self.win.application().is_none() {
+            return;
+        }
         let cfg = self.cfg.borrow();
         let queue: HashMap<_, _> = cfg
             .queue
@@ -608,7 +611,9 @@ impl App {
     }
 
     async fn fill_slots(self: &Ui) {
-        while let Some(h) = self.queue_head() {
+        while let Some(app) = self.win.application()
+            && let Some(h) = self.queue_head()
+        {
             // Starting during the initial check can leave the job paused when
             // the check finishes. Keep its place and recheck after yielding.
             if h.with_state(|s| matches!(s, ManagedTorrentState::Initializing(_))) {
@@ -616,11 +621,15 @@ impl App {
                 continue;
             }
 
+            // Closing the last window must let this start and any requested
+            // pause reach disk before Session::stop. Never start the next job
+            // once the window has detached from the application.
+            let _hold = app.hold();
             self.starting.replace(Some(QueueStart {
                 job: h.clone(),
                 pause_requested: None,
             }));
-            let s = self.session.clone();
+            let s = self.session.for_task();
             let job = h.clone();
             let task = tokio::spawn(async move { s.unpause(&job).await });
             // Give GTK a turn even when the worker finishes immediately.

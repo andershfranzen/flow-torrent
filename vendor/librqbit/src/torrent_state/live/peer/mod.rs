@@ -269,6 +269,9 @@ pub(crate) struct LivePeerState {
     // When the peer sends us data this is used to track if we asked for it.
     inflight_requests: HashSet<InflightRequest>,
 
+    // Per connection. Late responses to cancelled requests don't count.
+    pub received_requested_chunk: bool,
+
     // Bounded tolerance for chunks that arrive after we cancel requests.
     // This is intentionally approximate: we track a count instead of storing every
     // canceled chunk, so a peer is not disconnected for racing our cancel messages.
@@ -296,6 +299,7 @@ impl LivePeerState {
             bitfield: BF::default(),
             seeder: false,
             inflight_requests: Default::default(),
+            received_requested_chunk: false,
             late_cancelled_request_tolerance: 0,
             request_slots_changed: Default::default(),
             tx,
@@ -321,6 +325,7 @@ impl LivePeerState {
 
     pub fn remove_inflight_request(&mut self, chunk: &ChunkInfo) -> RemoveInflightRequestResult {
         if self.inflight_requests.remove(chunk) {
+            self.received_requested_chunk = true;
             self.request_slots_changed.notify_waiters();
             return RemoveInflightRequestResult::Expected;
         }

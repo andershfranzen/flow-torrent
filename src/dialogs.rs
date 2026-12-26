@@ -394,6 +394,7 @@ impl App {
             if let Ok(file) = d.save_future(Some(&app.win)).await
                 && let Some(meta) = h.metadata.load_full()
             {
+                app.session.require_grace();
                 match file
                     .replace_contents_future(
                         meta.torrent_bytes.clone(),
@@ -486,7 +487,7 @@ impl App {
                 w,
                 b,
                 Operation::Review,
-                inspect(a.session.clone(), src),
+                inspect(a.session.for_task(), src),
                 move |r| a.review(Arc::new(r)),
             );
         });
@@ -582,7 +583,7 @@ impl App {
                 b,
                 Operation::Commit,
                 add(
-                    a.session.clone(),
+                    a.session.for_task(),
                     r.clone(),
                     PathBuf::from(dest.text().as_str()),
                     selection.selected(),
@@ -618,7 +619,7 @@ impl App {
         glib::spawn_future_local(async move {
             if let Ok(choice @ (1 | 2)) = d.choose_future(Some(&a.win)).await {
                 let key = h.info_hash().as_string();
-                let s = a.session.clone();
+                let s = a.session.for_task();
                 let app = a.clone();
                 work(
                     &a.win,
@@ -813,7 +814,7 @@ impl App {
             let app = a.clone();
             let key = key.clone();
             let text = tag.text().to_string();
-            let s = a.session.clone();
+            let s = a.session.for_task();
             let job = h.clone();
             submit(
                 w,
@@ -1019,6 +1020,7 @@ impl App {
         action(&w, &p, "Create torrent", move |w, b| {
             let a = a.clone();
             let path = out.text().to_string();
+            a.session.require_grace();
             submit(
                 w,
                 b,

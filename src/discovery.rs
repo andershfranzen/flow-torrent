@@ -75,7 +75,7 @@ impl App {
         self.update_lookup_summary(self.cfg.borrow().queue.len());
         fade(&block);
         let started = std::time::Instant::now();
-        let session = self.session.clone();
+        let session = self.session.for_task();
         let progress = session.get_dht().map(|d| d.watch_lookup(hash));
         let request = source.clone();
         let no_source =
@@ -252,7 +252,7 @@ impl App {
                         .clone()
                         .unwrap_or_else(|| (0..meta.info.iter_file_details().count()).collect());
                     let result = tokio::spawn(add(
-                        app.session.clone(),
+                        app.session.for_task(),
                         meta.clone(),
                         dest,
                         files,
