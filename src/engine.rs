@@ -3,9 +3,11 @@ use librqbit::{limits::LimitsConfig, spawn_utils::BlockingSpawner, *};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
+    ffi::OsString,
     fs,
     io::{BufWriter, ErrorKind, Write},
     num::NonZeroU32,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -320,9 +322,34 @@ pub fn default_destination(mut folder: PathBuf, meta: &ListOnlyResponse) -> Path
     folder
 }
 
-fn destination_paths(r: &ListOnlyResponse, folder: &Path, reuse: bool) -> Result<HashSet<PathBuf>> {
+#[derive(Default)]
+struct DestinationPaths {
+    paths: HashSet<PathBuf>,
+    reused: HashSet<(u64, u64)>,
+    names: HashSet<OsString>,
+    hard_links: bool,
+}
+
+impl DestinationPaths {
+    fn reuses(&self, folder: &Path, file: &Path) -> bool {
+        // Directory aliases preserve the basename. Only hard links can give
+        // a reused file another name, so avoid probing unrelated files.
+        if !self.hard_links && !file.file_name().is_some_and(|n| self.names.contains(n)) {
+            return false;
+        }
+        folder
+            .join(file)
+            .metadata()
+            .is_ok_and(|m| self.reused.contains(&(m.dev(), m.ino())))
+    }
+}
+
+fn destination_paths(r: &ListOnlyResponse, folder: &Path, reuse: bool) -> Result<DestinationPaths> {
     let files = r.info.iter_file_details();
-    let mut paths = HashSet::with_capacity(files.size_hint().0);
+    let mut dest = DestinationPaths {
+        paths: HashSet::with_capacity(files.size_hint().0),
+        ..Default::default()
+    };
     for f in files {
         let path = f.filename.to_pathbuf();
         let mut p = folder.to_owned();
@@ -336,19 +363,32 @@ fn destination_paths(r: &ListOnlyResponse, folder: &Path, reuse: bool) -> Result
             match p.symlink_metadata() {
                 Ok(meta) => {
                     ensure!(!meta.is_symlink(), "Refusing to write through a symlink");
-                    ensure!(
-                        reuse || components.peek().is_some(),
-                        "{} already exists. Enable rechecking to reuse existing data.",
-                        p.display()
-                    );
+                    if components.peek().is_none() {
+                        ensure!(
+                            reuse,
+                            "{} already exists. Enable rechecking to reuse existing data.",
+                            p.display()
+                        );
+                        ensure!(
+                            meta.is_file(),
+                            "Cannot reuse {} as a regular file",
+                            p.display()
+                        );
+                        ensure!(
+                            dest.reused.insert((meta.dev(), meta.ino())),
+                            "Duplicate file path"
+                        );
+                        dest.names.insert(c.as_os_str().to_owned());
+                        dest.hard_links |= meta.nlink() > 1;
+                    }
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(e).with_context(|| format!("Checking {}", p.display())),
             }
         }
-        ensure!(paths.insert(p), "Duplicate file path");
+        ensure!(dest.paths.insert(p), "Duplicate file path");
     }
-    Ok(paths)
+    Ok(dest)
 }
 
 fn prepare_destination(
@@ -356,25 +396,28 @@ fn prepare_destination(
     r: &ListOnlyResponse,
     folder: &Path,
     reuse: bool,
-    checked: Option<HashSet<PathBuf>>,
+    checked: Option<DestinationPaths>,
 ) -> Result<()> {
     ensure!(s.get(r.info_hash.into()).is_none(), "Torrent already added");
-    let paths = match checked {
+    let dest = match checked {
         Some(paths) => paths,
         None => destination_paths(r, folder, reuse)?,
     };
     for h in jobs(s) {
         let other = h.output_folder();
-        if !other.starts_with(folder) && !folder.starts_with(other) {
+        let overlapping = other.starts_with(folder) || folder.starts_with(other);
+        if !overlapping && dest.reused.is_empty() {
             continue;
         }
         if let Some(m) = h.metadata.load().as_ref() {
-            ensure!(
-                !m.file_infos
-                    .iter()
-                    .any(|f| paths.contains(&other.join(&f.relative_filename))),
-                "Another transfer uses this path"
-            )
+            for file in &m.file_infos {
+                let name = &file.relative_filename;
+                if (overlapping && dest.paths.contains(&other.join(name)))
+                    || (!dest.reused.is_empty() && dest.reuses(other, name))
+                {
+                    bail!("Another transfer uses this path");
+                }
+            }
         }
     }
     fs::create_dir_all(folder)?;
@@ -560,6 +603,14 @@ mod tests {
         std::os::unix::fs::symlink(source.join("two.bin"), dest.join("two.bin"))?;
         let err = prepare_destination(&client, &r, &dest, true, None).unwrap_err();
         assert!(err.to_string().contains("symlink"));
+        fs::remove_file(dest.join("two.bin"))?;
+        fs::create_dir(dest.join("two.bin"))?;
+        let err = prepare_destination(&client, &r, &dest, true, None).unwrap_err();
+        assert!(err.to_string().contains("regular file"));
+        fs::remove_dir(dest.join("two.bin"))?;
+        fs::hard_link(dest.join("one.bin"), dest.join("two.bin"))?;
+        let err = prepare_destination(&client, &r, &dest, true, None).unwrap_err();
+        assert!(err.to_string().contains("Duplicate file"));
         let h = add(client.clone(), r, source.clone(), vec![0], true, true).await?;
         h.wait_until_initialized().await?;
         assert_eq!(h.only_files(), Some(vec![0]));
@@ -576,7 +627,11 @@ mod tests {
         let single = inspect(client.clone(), single.display().to_string()).await?;
         let err = prepare_destination(&client, &single, &source, true, None).unwrap_err();
         assert!(err.to_string().contains("Another transfer"));
-        prepare_destination(&client, &single, &dir.path().join("other"), false, None)?;
+        let other = dir.path().join("other");
+        prepare_destination(&client, &single, &other, false, None)?;
+        fs::hard_link(source.join("two.bin"), other.join("one.bin"))?;
+        let err = prepare_destination(&client, &single, &other, true, None).unwrap_err();
+        assert!(err.to_string().contains("Another transfer"));
         let link = magnet(&h);
         assert!(link.contains(&h.info_hash().as_string()));
         assert!(link.contains("example.invalid"));
@@ -695,23 +750,32 @@ mod tests {
         drop(guard);
         assert!(jobs(&client).is_empty());
         assert!(!dest.exists());
-        let (one, duplicate, conflict) = tokio::join!(
+        // A queued add may find an existing file through a different directory name.
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&dest, &alias)?;
+        let (one, duplicate, conflict, aliased) = tokio::join!(
             biased;
             submit(first.clone(), dest.clone()),
             submit(first, dest.clone()),
             submit(second.clone(), dest),
+            submit(second.clone(), alias),
         );
         one?.wait_until_initialized().await?;
         assert_eq!(
             duplicate.err().unwrap().to_string(),
             "Torrent already added"
         );
-        assert_eq!(
-            conflict.err().unwrap().to_string(),
-            "Another transfer uses this path"
-        );
+        for rejected in [conflict, aliased] {
+            assert_eq!(
+                rejected.err().unwrap().to_string(),
+                "Another transfer uses this path"
+            );
+        }
         assert_eq!(jobs(&client).len(), 1);
-        submit(second, root.path().join("other"))
+        let other = root.path().join("other");
+        fs::create_dir(&other)?;
+        fs::write(other.join("same-name"), [2])?;
+        submit(second, other)
             .await?
             .wait_until_initialized()
             .await?;
