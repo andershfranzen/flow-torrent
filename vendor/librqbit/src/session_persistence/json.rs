@@ -1,4 +1,4 @@
-use std::{any::TypeId, collections::HashMap, path::PathBuf};
+use std::{any::TypeId, collections::HashMap, path::PathBuf, sync::Arc};
 
 use crate::{
     api::TorrentIdOrHash,
@@ -29,7 +29,7 @@ struct SerializedSessionDatabase {
 pub struct JsonSessionPersistenceStore {
     output_folder: PathBuf,
     db_filename: PathBuf,
-    db_content: tokio::sync::RwLock<SerializedSessionDatabase>,
+    db_content: Arc<tokio::sync::RwLock<SerializedSessionDatabase>>,
     spawner: BlockingSpawner,
 }
 
@@ -65,7 +65,7 @@ impl JsonSessionPersistenceStore {
         Ok(Self {
             db_filename,
             output_folder,
-            db_content: tokio::sync::RwLock::new(db),
+            db_content: Arc::new(tokio::sync::RwLock::new(db)),
             spawner,
         })
     }
@@ -84,35 +84,31 @@ impl JsonSessionPersistenceStore {
         }
     }
 
-    // The caller holds the write lock through the checkpoint and any rollback.
-    async fn flush(&self, db: &SerializedSessionDatabase) -> anyhow::Result<()> {
-        let tmp_filename = format!("{}.tmp", self.db_filename.to_str().unwrap());
-        let mut tmp = tokio::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp_filename)
-            .await
-            .with_context(|| format!("error opening {tmp_filename:?}"))?;
-        trace!(?tmp_filename, "opened temp file");
-
-        let mut buf = Vec::new();
-        serde_json::to_writer(&mut buf, db).context("error serializing")?;
-
-        trace!(?tmp_filename, "serialized DB as JSON");
-        tmp.write_all(&buf)
-            .await
-            .with_context(|| format!("error writing {tmp_filename:?}"))?;
-        tmp.flush()
-            .await
-            .context("error flushing persistence file")?;
-        trace!(?tmp_filename, "wrote to temp file");
-
-        tokio::fs::rename(&tmp_filename, &self.db_filename)
-            .await
-            .context("error renaming persistence file")?;
-        trace!(filename=?self.db_filename, "wrote persistence");
-        Ok(())
+    // Keep the lock through rename and rollback, even if the async caller
+    // is cancelled while the blocking filesystem operation is in flight.
+    async fn flush(
+        &self,
+        db: tokio::sync::OwnedRwLockWriteGuard<SerializedSessionDatabase>,
+        rollback: impl FnOnce(&mut SerializedSessionDatabase) + Send + 'static,
+    ) -> anyhow::Result<tokio::sync::OwnedRwLockWriteGuard<SerializedSessionDatabase>> {
+        let filename = self.db_filename.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut db = db;
+            let write = || -> anyhow::Result<()> {
+                let tmp = filename.with_extension("json.tmp");
+                let buf = serde_json::to_vec(&*db).context("error serializing")?;
+                std::fs::write(&tmp, buf).with_context(|| format!("error writing {tmp:?}"))?;
+                std::fs::rename(&tmp, &filename).context("error renaming persistence file")?;
+                trace!(?filename, "wrote persistence");
+                Ok(())
+            };
+            if let Err(e) = write() {
+                rollback(&mut db);
+                return Err(e);
+            }
+            Ok(db)
+        })
+        .await?
     }
 
     fn torrent_bytes_filename(&self, info_hash: &Id20) -> PathBuf {
@@ -130,7 +126,7 @@ impl JsonSessionPersistenceStore {
             .session
             .upgrade()
             .and_then(|session| session.get(torrent.id().into()))
-            .is_some_and(|current| std::sync::Arc::ptr_eq(&current, torrent))
+            .is_some_and(|current| Arc::ptr_eq(&current, torrent))
     }
 
     async fn write_cached_torrent(&self, torrent: &ManagedTorrentHandle) {
@@ -165,7 +161,7 @@ impl JsonSessionPersistenceStore {
         }
 
         // Take the snapshot after waiting for any concurrent checkpoint.
-        let mut db = self.db_content.write().await;
+        let mut db = self.db_content.clone().write_owned().await;
         if !write_torrent_file && (!db.torrents.contains_key(&id) || !Self::still_managed(torrent))
         {
             return Ok(());
@@ -188,7 +184,7 @@ impl JsonSessionPersistenceStore {
         if !write_torrent_file {
             // Keep pending metadata changes for the next checkpoint on error.
             db.torrents.insert(id, st);
-            return self.flush(&db).await;
+            return self.flush(db, |_| {}).await.map(drop);
         }
 
         // Preserve the usual cache-first order for new jobs. For repairs,
@@ -198,14 +194,15 @@ impl JsonSessionPersistenceStore {
             self.write_cached_torrent(torrent).await;
         }
         let previous = db.torrents.insert(id, st);
-        if let Err(e) = self.flush(&db).await {
-            if let Some(old) = previous {
-                db.torrents.insert(id, old);
-            } else {
-                db.torrents.remove(&id);
-            }
-            return Err(e);
-        }
+        let _guard = self
+            .flush(db, move |db| {
+                if let Some(old) = previous {
+                    db.torrents.insert(id, old);
+                } else {
+                    db.torrents.remove(&id);
+                }
+            })
+            .await?;
         if repairing {
             self.write_cached_torrent(torrent).await;
         }
@@ -302,19 +299,21 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
 
     async fn delete(&self, id: TorrentId) -> anyhow::Result<()> {
         debug!(?id, "attempting to delete");
-        let mut db = self.db_content.write().await;
+        let mut db = self.db_content.clone().write_owned().await;
         if let Some(t) = db.torrents.remove(&id) {
-            if let Err(e) = self.flush(&db).await {
-                db.torrents.insert(id, t);
-                return Err(e);
-            }
+            let info_hash = t.info_hash;
+            let db = self
+                .flush(db, move |db| {
+                    db.torrents.insert(id, t);
+                })
+                .await?;
             // Older sessions can have multiple IDs sharing one hash's files.
-            if db.torrents.values().any(|row| row.info_hash == t.info_hash) {
+            if db.torrents.values().any(|row| row.info_hash == info_hash) {
                 return Ok(());
             }
             for tf in [
-                self.torrent_bytes_filename(&t.info_hash),
-                self.bitv_filename(&t.info_hash),
+                self.torrent_bytes_filename(&info_hash),
+                self.bitv_filename(&info_hash),
             ] {
                 if let Err(e) = tokio::fs::remove_file(&tf).await {
                     warn!(error=?e, filename=?tf, "error removing");
@@ -376,7 +375,7 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
     }
 
     async fn update_paused_batch(&self, torrents: &[ManagedTorrentHandle]) -> anyhow::Result<()> {
-        let mut db = self.db_content.write().await;
+        let mut db = self.db_content.clone().write_owned().await;
         for torrent in torrents {
             // Merge only the current pause flag, never a delayed copy of the row.
             if let Some(row) = db.torrents.get_mut(&torrent.id())
@@ -386,7 +385,7 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
                 row.is_paused = torrent.is_paused();
             }
         }
-        self.flush(&db).await
+        self.flush(db, |_| {}).await.map(drop)
     }
 
     async fn update_metadata(

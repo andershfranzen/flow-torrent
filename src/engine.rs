@@ -1137,6 +1137,28 @@ mod tests {
         client.set_paused_many(&handles, true).await?;
         assert_eq!(fs::metadata(&json)?.modified()?, std::time::UNIX_EPOCH);
 
+        let saved_paused = || -> Result<usize> {
+            let db: serde_json::Value = serde_json::from_slice(&fs::read(&json)?)?;
+            Ok(db["torrents"]
+                .as_object()
+                .unwrap()
+                .values()
+                .filter(|row| row["is_paused"] == true)
+                .count())
+        };
+
+        // Overlapping commands can visit the same jobs in different orders.
+        // The second must not leave the tail of the first command running.
+        let mut reversed = handles.clone();
+        reversed.reverse();
+        tokio::try_join!(
+            biased;
+            client.set_paused_many(&handles, false),
+            client.set_paused_many(&reversed, true),
+        )?;
+        assert!(handles.iter().all(|h| h.is_paused()));
+        assert_eq!(saved_paused()?, handles.len());
+
         // A persistence failure is still best-effort. The previous checkpoint
         // stays readable, and subsequent updates must be able to flush again.
         let tmp = db.join("session.json.tmp");
@@ -1146,6 +1168,9 @@ mod tests {
         assert!(handles.iter().all(|h| h.live().is_some()));
         assert_eq!(fs::read(&json)?, before);
         fs::remove_dir(&tmp)?;
+        // Retrying the same command must save even without new transitions.
+        client.set_paused_many(&handles, false).await?;
+        assert_eq!(saved_paused()?, 0);
         let selected = HashSet::from([0]);
         tokio::try_join!(
             client.set_paused_many(&handles, true),
@@ -1181,6 +1206,15 @@ mod tests {
             assert!(h.stats().finished);
             assert_eq!(h.stats().file_progress, [8]);
         }
+
+        // Retry before shutdown's transient pauses can obscure the user's choice.
+        let last = client.get(handles[35].id().into()).unwrap();
+        fs::create_dir(&tmp)?;
+        client.set_paused_many(&[last], false).await?;
+        assert_eq!(saved_paused()?, 1);
+        fs::remove_dir(&tmp)?;
+        client.stop().await;
+        assert_eq!(saved_paused()?, 0);
         Ok(())
     }
 

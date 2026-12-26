@@ -21,8 +21,11 @@ examples. The optional web UI is omitted.
 
 Only the explicit bulk commands use `Session::set_paused_many`. JSON persistence
 merges current pause flags into existing rows and checkpoints every 32 handles
-and on an early transition error. A crash can lose the current group. Single
-changes still flush immediately. Run Flow's
+and on an early transition error. Bulk commands run one at a time. The next
+command or orderly shutdown retries an unconfirmed checkpoint. The JSON
+writer holds its lock through rename even if the caller is cancelled. A
+process crash can still lose the current group. Single changes still flush
+immediately. Run Flow's
 `bulk_pause_checkpoints_and_restores_the_successful_prefix` and `dashboard`
 tests when updating this patch.
 

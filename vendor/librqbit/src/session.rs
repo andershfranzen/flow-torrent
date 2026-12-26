@@ -130,6 +130,8 @@ pub struct Session {
     peer_opts: PeerConnectionOptions,
     default_storage_factory: Option<BoxStorageFactory>,
     persistence: Option<Arc<dyn SessionPersistenceStore>>,
+    // Serialize bulk commands and retain the last unconfirmed checkpoint for retry.
+    bulk_pause: tokio::sync::Mutex<Vec<ManagedTorrentHandle>>,
     trackers: HashSet<url::Url>,
 
     lsd: Option<LocalServiceDiscovery>,
@@ -786,6 +788,7 @@ impl Session {
 
             let session = Arc::new(Self {
                 persistence,
+                bulk_pause: Default::default(),
                 bitv_factory,
                 peer_id,
                 dht,
@@ -1077,6 +1080,9 @@ impl Session {
 
     /// Stop the session and all managed tasks.
     pub async fn stop(&self) {
+        // Save user intent before the transient pauses used for shutdown.
+        let mut pending = self.bulk_pause.lock().await;
+        self.flush_bulk_pause(&mut pending).await;
         let torrents = self
             .db
             .read()
@@ -1090,6 +1096,7 @@ impl Session {
             }
         }
         self.cancellation_token.cancel();
+        drop(pending);
         // this sucks, but hopefully will be enough
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -1642,6 +1649,17 @@ impl Session {
         Ok(())
     }
 
+    async fn flush_bulk_pause(&self, pending: &mut Vec<ManagedTorrentHandle>) {
+        if !pending.is_empty()
+            && let Some(p) = &self.persistence
+            && let Err(e) = p.update_paused_batch(pending).await
+        {
+            warn!(storage=?p, error=?e, "error updating metadata");
+            return;
+        }
+        pending.clear();
+    }
+
     /// Apply an explicit bulk command in order. Checkpoint each small group
     /// so cancellation can interrupt at most one group of successful changes.
     pub async fn set_paused_many(
@@ -1650,6 +1668,12 @@ impl Session {
         paused: bool,
     ) -> anyhow::Result<()> {
         const CHECKPOINT: usize = 32;
+        let mut pending = self.bulk_pause.lock().await;
+        if self.cancellation_token.is_cancelled() {
+            bail!("session is stopped");
+        }
+        // A retry can have no transitions if they already succeeded in memory.
+        self.flush_bulk_pause(&mut pending).await;
         let mut changed = Vec::with_capacity(CHECKPOINT);
         for group in handles.chunks(CHECKPOINT) {
             changed.clear();
@@ -1665,11 +1689,11 @@ impl Session {
                 Ok::<_, anyhow::Error>(())
             });
             // Persist the successful prefix even if a later transition failed.
-            if !changed.is_empty()
-                && let Some(p) = &self.persistence
-                && let Err(e) = p.update_paused_batch(&changed).await
-            {
-                warn!(storage=?p, error=?e, "error updating metadata");
+            if !changed.is_empty() {
+                // A failed JSON write leaves earlier flags in the in-memory DB,
+                // so the next checkpoint includes them without retaining every job.
+                std::mem::swap(&mut *pending, &mut changed);
+                self.flush_bulk_pause(&mut pending).await;
             }
             result?;
         }
