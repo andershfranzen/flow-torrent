@@ -39,6 +39,9 @@ impl PeerList {
         // Replacing the whole buffer resets the scroll position. Keep unchanged
         // paragraphs laid out and leave selected addresses alone as counters move.
         let buffer = &self.buffer;
+        let selected = buffer
+            .selection_bounds()
+            .map(|(a, b)| buffer.text(&a, &b, false));
         let mut offset = 0;
         for (old, new) in previous.iter().zip(&lines) {
             if old != new {
@@ -68,6 +71,31 @@ impl PeerList {
                 buffer.insert(&mut end, "\n");
             }
             buffer.insert(&mut end, &lines[previous.len()..].join("\n"));
+        }
+        // Edits can move GTK's selection marks onto a different peer. Follow a
+        // selected address across row shifts and clear any other changed selection.
+        if let Some(text) = selected
+            && !buffer
+                .selection_bounds()
+                .is_some_and(|(a, b)| buffer.text(&a, &b, false) == text)
+        {
+            let mut offset = 0;
+            let position = lines.iter().find_map(|line| {
+                if line
+                    .split_once("    ")
+                    .is_some_and(|(address, _)| address == text.as_str())
+                {
+                    return Some(offset);
+                }
+                offset += line.chars().count() as i32 + 1;
+                None
+            });
+            if let Some(start) = position {
+                let end = start + text.chars().count() as i32;
+                buffer.select_range(&buffer.iter_at_offset(start), &buffer.iter_at_offset(end));
+            } else {
+                buffer.place_cursor(&buffer.start_iter());
+            }
         }
         *previous = lines;
     }
@@ -138,9 +166,18 @@ fn peer_refresh() -> Result<()> {
     view.emit_copy_clipboard();
     let clipboard = glib::MainContext::default().block_on(view.clipboard().read_text_future())?;
     assert_eq!(clipboard.as_deref(), Some("[2001:db8::080]:6881"));
+    rows.sort_unstable();
     rows.remove(230);
     check(rows.clone());
     assert_eq!(v.value(), 1203.);
+    // A row shifting under a selection cannot change the copied address.
+    rows.remove(0);
+    check(rows.clone());
+    let (a, b) = buffer.selection_bounds().unwrap();
+    assert_eq!(buffer.text(&a, &b, false), "[2001:db8::080]:6881");
+    rows.remove(79);
+    check(rows.clone());
+    assert!(buffer.selection_bounds().is_none());
     rows.truncate(2);
     check(rows);
     assert_eq!(v.value(), 0.);
