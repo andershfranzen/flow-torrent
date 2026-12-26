@@ -538,7 +538,29 @@ fn dashboard() -> Result<()> {
     ))?;
     rt.block_on(seed.wait_until_initialized())?;
     let bare = magnet(&seed);
+    let dismiss = || {
+        a.lookups
+            .first_child()
+            .unwrap()
+            .last_child()
+            .unwrap()
+            .last_child()
+            .unwrap()
+            .downcast::<Button>()
+            .unwrap()
+            .emit_clicked();
+    };
+    a.query.set_text("no matches");
+    a.refresh(false);
+    assert!(a.empty.is_visible());
     a.lookup(bare.clone(), false)?;
+    a.lookup(format!("{:040x}", 42), true)?;
+    assert!(!a.empty.is_visible());
+    assert_eq!(a.notes[2].label(), "0 queued  ·  2 pending");
+    assert!(a.footer.label().ends_with("2 of 8 transfers"));
+    dismiss();
+    assert_eq!(a.pending.borrow().len(), 1);
+    assert!(a.footer.label().ends_with("1 of 7 transfers"));
     pump(300);
     let action = || {
         a.lookups
@@ -552,23 +574,21 @@ fn dashboard() -> Result<()> {
             .unwrap()
     };
     assert_eq!(action().label().as_deref(), Some("Retry"));
-    a.lookups
-        .first_child()
-        .unwrap()
-        .last_child()
-        .unwrap()
-        .last_child()
-        .unwrap()
-        .downcast::<Button>()
-        .unwrap()
-        .emit_clicked();
+    dismiss();
     assert!(a.pending.borrow().is_empty());
+    assert!(a.empty.is_visible());
+    assert_eq!(a.notes[2].label(), "0 queued  ·  6 total");
+    assert!(a.footer.label().ends_with("0 of 6 transfers"));
+    a.query.set_text("");
+    a.refresh(false);
     let link = format!("{}&x.pe={}", bare, peer.listen_addr().unwrap());
     a.lookup(link.clone(), true)?;
     a.lookup(link.clone(), true)?;
     assert_eq!(a.pending.borrow().len(), 1);
+    assert!(a.footer.label().ends_with("7 of 7 transfers"));
     pump(950);
     assert!(a.pending.borrow().is_empty());
+    assert!(a.footer.label().ends_with("6 of 6 transfers"));
     let review = gtk::Window::list_toplevels()
         .into_iter()
         .filter_map(|obj| obj.downcast::<Window>().ok())
@@ -590,16 +610,7 @@ fn dashboard() -> Result<()> {
     }
     assert_eq!(action().label().as_deref(), Some("Review files"));
     assert_eq!(fs::read(&output)?, b"Existing data");
-    a.lookups
-        .first_child()
-        .unwrap()
-        .last_child()
-        .unwrap()
-        .last_child()
-        .unwrap()
-        .downcast::<Button>()
-        .unwrap()
-        .emit_clicked();
+    dismiss();
     assert!(a.pending.borrow().is_empty());
     fs::remove_file(&output)?;
     a.paste_transfer();
