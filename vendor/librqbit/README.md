@@ -17,6 +17,15 @@ The published archive has SHA-256
 Flow uses the published Cargo manifest, build script, source, resources and
 examples. The optional web UI is omitted.
 
+## Flow bulk pause and resume patch
+
+Only the explicit bulk commands use `Session::set_paused_many`. JSON persistence
+merges current pause flags into existing rows and checkpoints every 32 handles
+and on an early transition error. A crash can lose the current group. Single
+changes still flush immediately. Run Flow's
+`bulk_pause_checkpoints_and_restores_the_successful_prefix` and `dashboard`
+tests when updating this patch.
+
 ## Flow session restore patch
 
 In `src/session.rs`, restoring a JSON entry from its cached torrent file
@@ -26,13 +35,4 @@ file writes. A magnet recovered after a cache miss still saves its metadata.
 If restore could not load a job, adding valid metadata for the same hash
 reuses its JSON entry so a later deletion removes it completely.
 Run Flow's `json_restore_reuses_only_matching_torrent_files` and `local_swarm`
-tests when updating this patch.
-
-## Flow bulk pause and resume patch
-
-Only the explicit bulk commands use `Session::set_paused_many`. JSON persistence
-merges current pause flags into existing rows and checkpoints every 32 handles
-and on an early transition error. A crash can lose the current group. Single
-changes still flush immediately. Run Flow's
-`bulk_pause_checkpoints_and_restores_the_successful_prefix` and `dashboard`
 tests when updating this patch.
