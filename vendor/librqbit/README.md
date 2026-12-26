@@ -45,3 +45,12 @@ at least two seconds later. The retry uses the existing connection limit
 and lookup deadline. Run Flow's
 `trackerless_magnet_retries_a_rediscovered_disconnected_peer` test when
 updating this patch.
+
+## Flow dashboard stats patch
+
+`ManagedTorrent::stats_without_file_progress` shares the state and selected
+byte calculations with `stats()` but skips copying per-file progress for
+paused and live transfers. The Files dialog still uses `stats()`. Run Flow's
+`selective_download_and_existing_files` and
+`explicit_file_selection_survives_initialization_and_restart` tests when
+updating this patch.
