@@ -62,6 +62,16 @@ macos)
     codesign --verify --deep --strict Flow.app
     "$app/MacOS/FlowLauncher" create LICENSE packaged.torrent
     test -s packaged.torrent
+    # Exercise the actual launcher and check that all non-system libraries travel with it.
+    DYLD_PRINT_LIBRARIES=1 "$app/MacOS/FlowLauncher" --version 2>loaded.log
+    if grep -E '/(opt/homebrew|usr/local/Cellar)/.*dylib' loaded.log; then exit 1; fi
+    "$app/MacOS/FlowLauncher" >startup.log 2>&1 &
+    pid=$!
+    sleep 6
+    cat startup.log
+    kill -0 "$pid"
+    kill "$pid"
+    wait "$pid" || true
     ditto -c -k --keepParent Flow.app "dist/Flow-$version-macos-arm64.zip"
     ;;
 esac
