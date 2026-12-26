@@ -1,4 +1,5 @@
 use super::*;
+mod peers;
 use gtk::{CheckButton, Entry};
 use std::cell::OnceCell;
 
@@ -673,11 +674,7 @@ impl App {
             });
             file_list.get_or_init(|| FileList::new(content, items, job.only_files().as_deref()));
         });
-        let peers = page("Peers");
-        let pl = label("", "");
-        pl.set_selectable(true);
-        pl.set_valign(gtk::Align::Start);
-        peers.append(&scroll(&pl));
+        let peers = Rc::new(peers::PeerList::new(&page("Peers")));
         let trackers = page("Trackers");
         let tr = label(
             &h.shared()
@@ -731,15 +728,7 @@ impl App {
                         ))
                     }
                 }
-                lines.sort_unstable();
-                let text = if lines.is_empty() {
-                    "No connected peers".into()
-                } else {
-                    lines.join("\n")
-                };
-                if pl.label() != text {
-                    pl.set_label(&text);
-                }
+                peers.update(lines);
             }
             _ => {}
         };
