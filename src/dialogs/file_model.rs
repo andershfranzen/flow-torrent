@@ -138,3 +138,56 @@ fn file_selection() {
     assert_eq!(list.selected(), [0, 1, 2, 3]);
     assert!(add.is_sensitive());
 }
+
+#[test]
+#[ignore = "Run under Xvfb"]
+fn file_selection_matches_gtk_and_releases_metadata() {
+    gtk::init().unwrap();
+    let names = gtk::StringList::default();
+    for i in 0..257 {
+        names.append(&format!("file-{i}"));
+    }
+    let reference = gtk::MultiSelection::new(Some(names));
+    let source = Rc::new(String::from("file"));
+    let weak = Rc::downgrade(&source);
+    let model = FileModel::new(257, move |i| format!("{source}-{i}"));
+    // Compare selections across word boundaries and overlapping masks.
+    for i in 0..257 {
+        let start = (i * 73) % 257;
+        let len = (1 + i % 67).min(257 - start);
+        for selection in [
+            reference.upcast_ref::<gtk::SelectionModel>(),
+            model.upcast_ref(),
+        ] {
+            match i % 7 {
+                0 => selection.select_all(),
+                1 => selection.unselect_range(start, len),
+                2 => selection.select_item(start, false),
+                3 => selection.select_range(start, len, true),
+                4 => selection.unselect_item(start),
+                5 => selection.select_range(start, len, false),
+                _ => selection.set_selection(
+                    &gtk::Bitset::new_range(63, 130),
+                    &gtk::Bitset::new_range(start, len),
+                ),
+            };
+        }
+        assert!(reference.selection().equals(&model.selection()));
+        // GTK leaves bits outside the requested range unspecified.
+        let expected = reference.selection_in_range(start, len);
+        let actual = model.selection_in_range(start, len);
+        for pos in start..start + len {
+            assert_eq!(expected.contains(pos), actual.contains(pos));
+        }
+    }
+
+    // A row held by a recycled widget can outlive the model.
+    let row = model
+        .item(256)
+        .unwrap()
+        .downcast::<gtk::StringObject>()
+        .unwrap();
+    drop(model);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(row.string(), "file-256");
+}
