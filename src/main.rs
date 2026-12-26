@@ -85,6 +85,11 @@ fn work<T: Send + 'static>(
     });
 }
 type Ui = Rc<App>;
+struct QueueStart {
+    job: Job,
+    // A user action has removed the entry and now owns its final state.
+    pause_requested: Option<bool>,
+}
 struct App {
     win: gtk::ApplicationWindow,
     session: Arc<Session>,
@@ -111,6 +116,7 @@ struct App {
     footer: Label,
     monitor: RefCell<Option<gio::FileMonitor>>,
     busy: Cell<bool>,
+    starting: RefCell<Option<QueueStart>>,
 }
 impl App {
     fn notify(self: &Ui, text: &str) {
@@ -221,8 +227,20 @@ impl App {
     }
     fn toggle(self: &Ui, h: Job) {
         let key = h.info_hash().as_string();
-        if self.cfg.borrow().queue.contains(&key) {
-            self.change(|c| c.queue.retain(|k| k != &key));
+        let queued = self.cfg.borrow().queue.contains(&key);
+        if queued && !self.change(|c| c.queue.retain(|k| k != &key)) {
+            return;
+        }
+        // While unpause is running, the engine can lag behind the last click.
+        if let Some(start) = self.starting.borrow_mut().as_mut()
+            && Arc::ptr_eq(&start.job, &h)
+        {
+            start.pause_requested = Some(queued || !start.pause_requested.unwrap_or(false));
+            if !queued {
+                return;
+            }
+        }
+        if queued {
             self.notify("Removed from queue");
             self.refresh(false);
             return;
@@ -424,6 +442,7 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
         footer,
         monitor: Default::default(),
         busy: Cell::new(false),
+        starting: RefCell::new(None),
     });
     let first = gtk::ToggleButton::with_label("All");
     let mut tab_buttons = Vec::with_capacity(choices.len());
@@ -502,6 +521,19 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
             if !app.change(|c| c.queue.clear()) {
                 return;
             }
+            let starting = app.starting.borrow_mut().as_mut().map(|start| {
+                start.pause_requested = Some(pause);
+                start.job.clone()
+            });
+            // The dispatcher applies the request to its in-flight job.
+            // Exclude that handle from the snapshot for this bulk command.
+            let jobs = move |session: &Session| {
+                let mut handles = engine::jobs(session);
+                if let Some(job) = starting {
+                    handles.retain(|h| !Arc::ptr_eq(h, &job));
+                }
+                handles
+            };
             let s = app.session.clone();
             work(
                 &app.win,

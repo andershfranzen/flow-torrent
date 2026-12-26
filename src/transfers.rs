@@ -1,5 +1,7 @@
 use super::*;
-use librqbit::{TorrentStats, TorrentStatsState as State};
+use librqbit::{
+    ManagedTorrentState, TorrentStats, TorrentStatsState as State, api::TorrentIdOrHash,
+};
 use std::cmp::Reverse;
 
 pub(super) struct Row {
@@ -422,7 +424,6 @@ impl App {
         let count = all.len();
         let mut rows = self.rows.borrow_mut();
         let mut order = Vec::with_capacity(count);
-        let mut next = None;
         let mut totals = Totals::default();
         for h in &all {
             let create_row = || {
@@ -440,9 +441,6 @@ impl App {
                 *row = create_row();
             }
             let queued = queue.get(row.key.as_str()).copied();
-            if queued == Some(0) {
-                next = Some(h.clone());
-            }
             let st = summary_stats(h);
             let live = st.live.is_some();
             if tick
@@ -497,13 +495,16 @@ impl App {
             self.nodes.set(responsive_nodes(&self.session));
         }
         self.update_summary(&totals, count, visible, cfg.queue.len());
-        if tick
-            && !self.busy.get()
+        if !cfg.queue.is_empty()
             && (cfg.slots == 0 || totals.active + totals.checking < cfg.slots)
-            && let Some(key) = cfg.queue.first().cloned()
+            && !self.busy.replace(true)
         {
-            drop(cfg);
-            self.start_next(key, next);
+            let app = self.clone();
+            glib::spawn_future_local(async move {
+                app.fill_slots().await;
+                app.refresh(false);
+                app.busy.set(false);
+            });
         }
     }
 
@@ -584,25 +585,74 @@ impl App {
         self.footer.set_label(&summary);
     }
 
-    fn start_next(self: &Ui, key: String, next: Option<Job>) {
-        if let Some(h) = next
-            && h.is_paused()
+    fn queue_head(&self) -> Option<Job> {
+        let cfg = self.cfg.borrow();
+        if cfg.queue.is_empty() || !cfg.has_slot(&self.session) {
+            return None;
+        }
+        // Discard a run of stale keys with a single settings write.
+        let next = cfg.queue.iter().enumerate().find_map(|(i, key)| {
+            let job = self.session.get(TorrentIdOrHash::parse(key).ok()?)?;
+            (job.is_paused() && job.info_hash().as_string() == *key).then_some((i, job))
+        });
+        let stale = next.as_ref().map_or(cfg.queue.len(), |(i, _)| *i);
+        drop(cfg);
+        if stale != 0
+            && !self.change(|c| {
+                c.queue.drain(..stale);
+            })
         {
-            self.busy.set(true);
+            return None;
+        }
+        next.map(|(_, job)| job)
+    }
+
+    async fn fill_slots(self: &Ui) {
+        while let Some(h) = self.queue_head() {
+            // Starting during the initial check can leave the job paused when
+            // the check finishes. Keep its place and recheck after yielding.
+            if h.with_state(|s| matches!(s, ManagedTorrentState::Initializing(_))) {
+                glib::timeout_future(Duration::from_millis(50)).await;
+                continue;
+            }
+
+            self.starting.replace(Some(QueueStart {
+                job: h.clone(),
+                pause_requested: None,
+            }));
             let s = self.session.clone();
-            let a = self.clone();
-            let task = tokio::spawn(async move { s.unpause(&h).await });
-            glib::spawn_future_local(async move {
-                let result = task.await;
-                a.busy.set(false);
-                a.change(|c| c.queue.retain(|k| k != &key));
-                if let Err(e) = result.map_err(anyhow::Error::from).and_then(|r| r) {
-                    error(&a.win, e)
+            let job = h.clone();
+            let task = tokio::spawn(async move { s.unpause(&job).await });
+            // Give GTK a turn even when the worker finishes immediately.
+            glib::timeout_future(Duration::from_millis(1)).await;
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let requested = self.starting.take().and_then(|start| start.pause_requested);
+            if !self
+                .session
+                .get(h.id().into())
+                .is_some_and(|j| Arc::ptr_eq(&j, &h))
+            {
+                continue;
+            }
+            if let Err(e) = result {
+                error(&self.win, e);
+            }
+            if let Some(pause) = requested {
+                if pause
+                    && !h.is_paused()
+                    && let Err(e) = self.session.pause(&h).await
+                {
+                    error(&self.win, e);
                 }
-            });
-        } else {
-            self.change(|c| c.queue.retain(|k| k != &key));
-            self.notify("Removed from queue");
+                // The user removed this entry. Leave any later edits alone.
+                continue;
+            }
+            let key = h.info_hash().as_string();
+            if self.cfg.borrow().queue.contains(&key)
+                && !self.change(|c| c.queue.retain(|k| k != &key))
+            {
+                break;
+            }
         }
     }
 }

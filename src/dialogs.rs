@@ -557,12 +557,7 @@ impl App {
             let cfg = a.cfg.borrow();
             let queue = !paused.is_active()
                 && cfg.slots > 0
-                && (!cfg.queue.is_empty()
-                    || a.session.with_torrents(|jobs| {
-                        jobs.filter(|(_, h)| !h.is_paused() && !summary_stats(h).finished)
-                            .nth(cfg.slots - 1)
-                            .is_some()
-                    }));
+                && (!cfg.queue.is_empty() || !cfg.has_slot(&a.session));
             let a = a.clone();
             let tag = tag.text().trim().to_string();
             submit(
@@ -789,10 +784,11 @@ impl App {
             let k = key.clone();
             let win = w.clone();
             row.append(&button("Queue first", move || {
-                a.change(|c| {
-                    c.queue.retain(|v| *v != k);
-                    c.queue.insert(0, k.clone())
-                });
+                // The queue may have changed while the dialog was open.
+                let position = a.cfg.borrow().queue.iter().position(|v| *v == k);
+                if let Some(i) = position {
+                    a.change(|c| c.queue[..=i].rotate_right(1));
+                }
                 win.close()
             }));
         }
@@ -989,6 +985,7 @@ impl App {
             }) {
                 a.apply_limits();
                 a.monitor();
+                a.refresh(false);
                 a.notify("Settings saved");
                 w.close()
             }

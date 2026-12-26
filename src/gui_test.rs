@@ -298,16 +298,6 @@ fn dashboard() -> Result<()> {
         .filter_map(|obj| obj.downcast::<Window>().ok())
         .find(|window| window.is_visible() && window.is_modal())
         .unwrap();
-    fn descendants(root: &gtk::Widget) -> Vec<gtk::Widget> {
-        let mut result = vec![];
-        let mut next = root.first_child();
-        while let Some(w) = next {
-            next = w.next_sibling();
-            result.extend(descendants(&w));
-            result.push(w);
-        }
-        result
-    }
     let settings = descendants(dialog.upcast_ref())
         .into_iter()
         .find_map(|widget| {
@@ -661,6 +651,187 @@ fn dashboard() -> Result<()> {
     Ok(())
 }
 
+fn descendants(root: &gtk::Widget) -> Vec<gtk::Widget> {
+    let mut result = vec![];
+    let mut next = root.first_child();
+    while let Some(w) = next {
+        next = w.next_sibling();
+        result.extend(descendants(&w));
+        result.push(w);
+    }
+    result
+}
+
+#[test]
+#[ignore = "Run with make queue-test"]
+fn queue_dispatch() -> Result<()> {
+    let rt = tokio::runtime::Runtime::new()?;
+    let _enter = rt.enter();
+    let tmp = tempfile::tempdir()?;
+    STORE.set(tmp.path().join("settings")).unwrap();
+    let mut cfg = Config {
+        folder: tmp.path().join("client"),
+        slots: 16,
+        dht: false,
+        lan: false,
+        ..Default::default()
+    };
+    let session = || {
+        Session::new_with_opts(
+            tmp.path().join("client"),
+            SessionOptions {
+                dht: None,
+                listen: None,
+                disable_local_service_discovery: true,
+                disable_trackers: true,
+                persistence: Some(librqbit::SessionPersistenceConfig::Json {
+                    folder: Some(tmp.path().join("session")),
+                }),
+                fastresume: true,
+                ..Default::default()
+            },
+        )
+    };
+    let s = rt.block_on(session())?;
+    rt.block_on(async {
+        for i in 0..21usize {
+            let path = tmp.path().join(format!("Queue {i:03}"));
+            fs::write(&path, i.to_le_bytes())?;
+            let meta = path.with_extension("torrent");
+            create(path, meta.clone(), vec![]).await?;
+            let r = inspect(s.clone(), meta.display().to_string()).await?;
+            cfg.queue.push(r.info_hash.as_string());
+            let h = add(
+                s.clone(),
+                Arc::new(r),
+                cfg.folder.clone(),
+                vec![0],
+                true,
+                false,
+            )
+            .await?;
+            h.wait_until_initialized().await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })?;
+    let manual = cfg.queue.pop().unwrap();
+    cfg.queue.reverse();
+    let order = cfg.queue.clone();
+    cfg.queue.splice(..0, ["missing".into(), "0".repeat(40)]);
+    cfg.save()?;
+    rt.block_on(s.stop());
+    drop(s);
+
+    let app = gtk::Application::builder()
+        .application_id("io.flowtorrent.QueueTest")
+        .build();
+    app.register(gio::Cancellable::NONE)?;
+    let win = gtk::ApplicationWindow::builder().application(&app).build();
+    let s = rt.block_on(session())?;
+    let job = |key: &str| {
+        s.get(librqbit::api::TorrentIdOrHash::parse(key).unwrap())
+            .unwrap()
+    };
+    let start = std::time::Instant::now();
+    let a = build(&win, s.clone(), Config::load()?);
+    let pump_until = |done: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !done() && std::time::Instant::now() < deadline {
+            glib::MainContext::default().iteration(true);
+        }
+        assert!(done());
+    };
+    let drain = || pump_until(&|| !a.busy.get());
+    drain();
+    eprintln!(
+        "Restored 16 disconnected downloads in {:?}",
+        start.elapsed()
+    );
+    assert_eq!(Config::load()?.queue, order[16..]);
+    for (i, key) in order.iter().enumerate() {
+        assert_eq!(job(key).live().is_some(), i < 16);
+    }
+
+    let h = job(&order[16]);
+    let starting = || {
+        a.starting
+            .borrow()
+            .as_ref()
+            .is_some_and(|start| Arc::ptr_eq(&start.job, &h))
+    };
+    // Cancel a start and change queue order and capacity while it is in flight.
+    assert!(a.change(|c| c.slots = 0));
+    a.refresh(false);
+    pump_until(&starting);
+    a.toggle(h.clone());
+    assert!(a.change(|c| {
+        c.slots = 17;
+        c.queue.reverse();
+    }));
+    drain();
+    assert!(job(&order[19]).live().is_some());
+    assert_eq!(
+        Config::load()?.queue,
+        [order[18].clone(), order[17].clone()]
+    );
+    assert!(a.change(|c| c.slots = 0));
+    a.refresh(false);
+    drain();
+    assert!(Config::load()?.queue.is_empty());
+    assert_eq!(jobs(&s).iter().filter(|h| h.live().is_some()).count(), 19);
+    assert!(job(&manual).is_paused() && job(&order[16]).is_paused());
+
+    let start = || {
+        assert!(a.change(|c| c.queue.push(order[16].clone())));
+        a.refresh(false);
+        pump_until(&starting);
+    };
+    let click = |text: &str| {
+        Window::list_toplevels()
+            .iter()
+            .flat_map(descendants)
+            .filter_map(|w| w.downcast::<Button>().ok())
+            .find(|b| b.label().as_deref() == Some(text))
+            .unwrap()
+            .emit_clicked();
+    };
+
+    // An open details dialog cannot restore a cancelled queue entry.
+    start();
+    a.details(h.clone());
+    a.toggle(h.clone());
+    click("Queue first");
+    assert!(Config::load()?.queue.is_empty());
+
+    // A stale completion must leave a newly queued entry for the same job alone.
+    assert!(a.change(|c| {
+        c.slots = 1;
+        c.queue.push(order[16].clone());
+    }));
+    drain();
+    assert!(h.is_paused());
+    assert_eq!(Config::load()?.queue, [order[16].clone()]);
+    a.toggle(h.clone());
+    assert!(a.change(|c| c.slots = 0));
+
+    // A newer resume overrides the cancellation while the worker is finishing.
+    start();
+    a.toggle(h.clone());
+    a.toggle(h.clone());
+    drain();
+    assert!(h.live().is_some());
+
+    // The bulk worker and the queue must not both pause the same job.
+    rt.block_on(s.pause(&h))?;
+    start();
+    click("Pause all");
+    drain();
+    pump_until(&|| jobs(&s).iter().all(|job| job.is_paused()));
+    assert!(Config::load()?.queue.is_empty());
+    win.close();
+    Ok(())
+}
+
 // Time the synchronous work GTK has to finish before it can draw another frame.
 // Keep the session local, paused and deterministic across runs.
 #[test]
@@ -715,8 +886,14 @@ fn transfer_list_benchmark() -> Result<()> {
         .default_width(1140)
         .default_height(740)
         .build();
+    // Keep the synthetic queue out of startup dispatch, even if a benchmark
+    // pumps the GTK main loop to include layout and paint.
+    let queued = std::mem::take(&mut cfg.queue);
     let start = Instant::now();
     let a = build(&win, s, cfg);
+    a.busy.set(true);
+    a.cfg.borrow_mut().queue = queued;
+    a.refresh(false);
     eprintln!(
         "{count} queued transfers, build and present: {:?}",
         start.elapsed()
