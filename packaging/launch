@@ -3,4 +3,7 @@ set -eu
 base=$(cd "$(dirname "$0")/.." && pwd)
 export XDG_DATA_DIRS="$base/Resources/share"
 export GSETTINGS_SCHEMA_DIR="$XDG_DATA_DIRS/glib-2.0/schemas"
+# Do not mix host Homebrew plugins with the app's private GLib and GTK.
+export GDK_PIXBUF_MODULE_FILE=/dev/null
+export GIO_MODULE_DIR="$base/Resources/gio-modules"
 exec "$base/MacOS/flow" "$@"

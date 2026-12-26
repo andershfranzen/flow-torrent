@@ -44,6 +44,12 @@ windows)
 macos)
     app=Flow.app/Contents
     mkdir -p "$app"/{MacOS,Frameworks,Resources/share/{icons,glib-2.0}}
+    mkdir -p "$app/Resources/gio-modules" Flow.iconset
+    for size in 16 32 128 256 512; do
+        rsvg-convert -w "$size" -h "$size" share/flow.svg > "Flow.iconset/icon_${size}x${size}.png"
+        rsvg-convert -w "$((size*2))" -h "$((size*2))" share/flow.svg > "Flow.iconset/icon_${size}x${size}@2x.png"
+    done
+    iconutil -c icns Flow.iconset -o "$app/Resources/Flow.icns"
     cp "$bin" "$app/MacOS/flow"
     cp packaging/Info.plist "$app/"
     plutil -replace CFBundleShortVersionString -string "$version" "$app/Info.plist"
@@ -69,6 +75,7 @@ macos)
     pid=$!
     sleep 6
     cat startup.log
+    if grep -E 'CRITICAL|implemented in both' startup.log; then exit 1; fi
     kill -0 "$pid"
     kill "$pid"
     wait "$pid" || true
