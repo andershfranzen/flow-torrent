@@ -1,0 +1,65 @@
+name: Check Windows package
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: Desktop packages run number (ID from the Actions URL)
+        required: true
+permissions:
+  actions: read
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Require a package built from main
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run }}
+        run: |
+          if ($env:RUN_ID -notmatch '^[0-9]+$') { throw 'Expected a run ID' }
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:RUN_ID" | ConvertFrom-Json
+          if ($run.path -ne '.github/workflows/release.yml' -or $run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'main') { throw 'Unexpected build origin' }
+      - uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run }}
+          name: flow-windows
+      - name: Launch extracted app without MSYS2
+        shell: pwsh
+        run: |
+          Expand-Archive -Path 'Flow-*-windows-x64.zip' -DestinationPath .
+          Set-Location Flow
+          ./Flow.exe --version
+          ./Flow.exe create LICENSE check.torrent
+          if (!(Test-Path check.torrent)) { throw 'No torrent created' }
+          Add-Type -AssemblyName System.Drawing
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public class Window {
+              [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
+          }
+          '@
+          $app = Start-Process ./Flow.exe -PassThru
+          try {
+            Start-Sleep 8
+            $app.Refresh()
+            if ($app.HasExited -or !$app.MainWindowHandle -or $app.MainWindowTitle -ne 'Flow') { throw 'Flow window missing' }
+            $image = New-Object System.Drawing.Bitmap 1140,740
+            $graphics = [System.Drawing.Graphics]::FromImage($image)
+            $dc = $graphics.GetHdc()
+            [Window]::PrintWindow($app.MainWindowHandle, $dc, 2)
+            $graphics.ReleaseHdc($dc)
+            $image.Save("$pwd/dashboard.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            $graphics.Dispose()
+            $image.Dispose()
+          } finally {
+            if (!$app.HasExited) { $app.CloseMainWindow() | Out-Null }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-dashboard
+          path: Flow/dashboard.png
