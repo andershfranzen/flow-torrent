@@ -1650,10 +1650,48 @@ impl Session {
         Ok(())
     }
 
-    pub async fn unpause(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
+    fn resume_torrent(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
         let peer_rx = self.make_peer_rx_managed_torrent(handle, true);
-        handle.start(peer_rx, false)?;
+        handle.start(peer_rx, false)
+    }
+
+    pub async fn unpause(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
+        self.resume_torrent(handle)?;
         self.try_update_persistence_metadata(handle).await;
+        Ok(())
+    }
+
+    /// Apply an explicit bulk command in order. Checkpoint each small group
+    /// so cancellation can interrupt at most one group of successful changes.
+    pub async fn set_paused_many(
+        self: &Arc<Self>,
+        handles: &[ManagedTorrentHandle],
+        paused: bool,
+    ) -> anyhow::Result<()> {
+        const CHECKPOINT: usize = 32;
+        let mut changed = Vec::with_capacity(CHECKPOINT);
+        for group in handles.chunks(CHECKPOINT) {
+            changed.clear();
+            let result = group.iter().try_for_each(|handle| {
+                if handle.is_paused() != paused {
+                    if paused {
+                        handle.pause()?;
+                    } else {
+                        self.resume_torrent(handle)?;
+                    }
+                    changed.push(handle.clone());
+                }
+                Ok::<_, anyhow::Error>(())
+            });
+            // Persist the successful prefix even if a later transition failed.
+            if !changed.is_empty()
+                && let Some(p) = &self.persistence
+                && let Err(e) = p.update_paused_batch(&changed).await
+            {
+                warn!(storage=?p, error=?e, "error updating metadata");
+            }
+            result?;
+        }
         Ok(())
     }
 

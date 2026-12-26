@@ -581,6 +581,104 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bulk_pause_checkpoints_and_restores_the_successful_prefix() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("payload");
+        fs::create_dir(&folder)?;
+        let db = root.path().join("session");
+        let json = db.join("session.json");
+        let session = || {
+            Session::new_with_opts(
+                folder.clone(),
+                SessionOptions {
+                    dht: None,
+                    disable_local_service_discovery: true,
+                    disable_trackers: true,
+                    persistence: Some(SessionPersistenceConfig::Json {
+                        folder: Some(db.clone()),
+                    }),
+                    fastresume: true,
+                    ..Default::default()
+                },
+            )
+        };
+        let client = session().await?;
+        client.set_paused_many(&[], true).await?;
+        assert!(!json.exists());
+        let mut handles = Vec::new();
+        for i in 0..36 {
+            let path = folder.join(format!("job-{i}"));
+            fs::write(&path, [i; 8])?;
+            let file = root.path().join(format!("{i}.torrent"));
+            create(path, file.clone(), vec![]).await?;
+            let meta = inspect(client.clone(), file.display().to_string()).await?;
+            let h = add(
+                client.clone(),
+                Arc::new(meta),
+                folder.clone(),
+                vec![0],
+                i % 2 == 0,
+                true,
+            )
+            .await?;
+            h.wait_until_initialized().await?;
+            handles.push(h);
+        }
+
+        client.set_paused_many(&handles, true).await?;
+        assert!(handles.iter().all(|h| h.is_paused()));
+        fs::File::open(&json)?.set_modified(std::time::UNIX_EPOCH)?;
+        client.set_paused_many(&handles, true).await?;
+        assert_eq!(fs::metadata(&json)?.modified()?, std::time::UNIX_EPOCH);
+
+        // A persistence failure is still best-effort. The previous checkpoint
+        // stays readable, and subsequent updates must be able to flush again.
+        let tmp = db.join("session.json.tmp");
+        let before = fs::read(&json)?;
+        fs::create_dir(&tmp)?;
+        client.set_paused_many(&handles, false).await?;
+        assert!(handles.iter().all(|h| h.live().is_some()));
+        assert_eq!(fs::read(&json)?, before);
+        fs::remove_dir(&tmp)?;
+        let selected = HashSet::from([0]);
+        tokio::try_join!(
+            client.set_paused_many(&handles, true),
+            client.update_only_files(&handles[0], &selected),
+        )?;
+
+        // A deletion after the snapshot leaves a handle that cannot restart.
+        // The second checkpoint must save jobs 32 and 33 before returning.
+        let removed = &handles[34];
+        client.delete(removed.id().into(), false).await?;
+        let err = client.set_paused_many(&handles, false).await.unwrap_err();
+        let single = client.unpause(removed).await.unwrap_err();
+        assert_eq!(err.to_string(), single.to_string());
+        assert!(handles[..34].iter().all(|h| h.live().is_some()));
+        assert!(handles[35].is_paused());
+        client.stop().await;
+        drop(client);
+
+        let client = session().await?;
+        assert_eq!(jobs(&client).len(), 35);
+        for (i, old) in handles.iter().enumerate() {
+            let h = client.get(old.id().into());
+            if i == 34 {
+                assert!(h.is_none());
+                continue;
+            }
+            let h = h.context("lost job")?;
+            h.wait_until_initialized().await?;
+            assert_eq!(h.is_paused(), i == 35);
+            if i == 0 {
+                assert_eq!(h.only_files(), Some(vec![0]));
+            }
+            assert!(h.stats().finished);
+            assert_eq!(h.stats().file_progress, [8]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn json_restore_reuses_only_matching_torrent_files() -> Result<()> {
         let root = tempfile::tempdir()?;
         let folder = root.path().join("payload");

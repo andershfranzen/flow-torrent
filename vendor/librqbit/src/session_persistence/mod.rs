@@ -81,6 +81,14 @@ pub trait SessionPersistenceStore: core::fmt::Debug + Send + Sync + BitVFactory 
         id: TorrentId,
         torrent: &ManagedTorrentHandle,
     ) -> anyhow::Result<()>;
+    async fn update_paused_batch(&self, torrents: &[ManagedTorrentHandle]) -> anyhow::Result<()> {
+        for torrent in torrents {
+            if let Err(e) = self.update_metadata(torrent.id(), torrent).await {
+                tracing::warn!(storage=?self, error=?e, "error updating metadata");
+            }
+        }
+        Ok(())
+    }
     async fn stream_all(
         &self,
     ) -> anyhow::Result<BoxStream<'_, anyhow::Result<(TorrentId, SerializedTorrent)>>>;

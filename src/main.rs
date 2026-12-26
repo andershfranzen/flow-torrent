@@ -504,14 +504,8 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
             work(
                 &app.win,
                 async move {
-                    for h in jobs(&s) {
-                        if pause && !h.is_paused() {
-                            s.pause(&h).await?
-                        } else if !pause && h.is_paused() {
-                            s.unpause(&h).await?
-                        }
-                    }
-                    Ok(())
+                    let handles = jobs(&s);
+                    s.set_paused_many(&handles, pause).await
                 },
                 |_| (),
             )
