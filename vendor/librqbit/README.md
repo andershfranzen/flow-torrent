@@ -45,3 +45,11 @@ at least two seconds later. The retry uses the existing connection limit
 and lookup deadline. Run Flow's
 `trackerless_magnet_retries_a_rediscovered_disconnected_peer` test when
 updating this patch.
+
+## Flow peer availability patch
+
+In `src/torrent_state/live/mod.rs`, an idle requester also waits for its
+peer's bitfield to change. New HAVE messages wake only that peer's requester.
+Peers that omit the initial bitfield can still receive HAVE messages as
+pieces arrive. Run Flow's `relay_announces_new_pieces_to_idle_clients` test
+when updating this patch.
