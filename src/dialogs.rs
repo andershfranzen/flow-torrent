@@ -772,10 +772,11 @@ impl App {
             let k = key.clone();
             let win = w.clone();
             row.append(&button("Queue first", move || {
-                a.change(|c| {
-                    c.queue.retain(|v| *v != k);
-                    c.queue.insert(0, k.clone())
-                });
+                // The queue may have changed while the dialog was open.
+                let position = a.cfg.borrow().queue.iter().position(|v| *v == k);
+                if let Some(i) = position {
+                    a.change(|c| c.queue[..=i].rotate_right(1));
+                }
                 win.close()
             }));
         }

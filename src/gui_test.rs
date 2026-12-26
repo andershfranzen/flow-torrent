@@ -2,6 +2,17 @@ use super::*;
 use librqbit::{ListenerOptions, SessionOptions};
 use std::fs;
 
+fn descendants(root: &gtk::Widget) -> Vec<gtk::Widget> {
+    let mut result = vec![];
+    let mut next = root.first_child();
+    while let Some(w) = next {
+        next = w.next_sibling();
+        result.extend(descendants(&w));
+        result.push(w);
+    }
+    result
+}
+
 #[test]
 #[ignore = "Run under Xvfb with a private XDG_DATA_HOME"]
 fn dashboard() -> Result<()> {
@@ -294,16 +305,6 @@ fn dashboard() -> Result<()> {
         .filter_map(|obj| obj.downcast::<Window>().ok())
         .find(|window| window.is_visible() && window.is_modal())
         .unwrap();
-    fn descendants(root: &gtk::Widget) -> Vec<gtk::Widget> {
-        let mut result = vec![];
-        let mut next = root.first_child();
-        while let Some(w) = next {
-            next = w.next_sibling();
-            result.extend(descendants(&w));
-            result.push(w);
-        }
-        result
-    }
     let settings = descendants(dialog.upcast_ref())
         .into_iter()
         .find_map(|widget| {
@@ -718,10 +719,18 @@ fn queue_dispatch() -> Result<()> {
         assert_eq!(job(key).live().is_some(), i < 16);
     }
 
-    // Edit the queue after scheduling a refill, before GLib dispatches it.
+    let h = job(&order[16]);
+    let starting = || {
+        a.starting
+            .borrow()
+            .as_ref()
+            .is_some_and(|start| Arc::ptr_eq(&start.job, &h))
+    };
+    // Cancel a start and change queue order and capacity while it is in flight.
     assert!(a.change(|c| c.slots = 0));
     a.refresh(false);
-    a.toggle(job(&order[16]));
+    pump_until(&starting);
+    a.toggle(h.clone());
     assert!(a.change(|c| {
         c.slots = 17;
         c.queue.reverse();
@@ -739,14 +748,52 @@ fn queue_dispatch() -> Result<()> {
     assert_eq!(jobs(&s).iter().filter(|h| h.live().is_some()).count(), 19);
     assert!(job(&manual).is_paused() && job(&order[16]).is_paused());
 
-    // Leaving the queue while unpause is in flight must still leave it paused.
-    let h = job(&order[16]);
-    assert!(a.change(|c| c.queue.push(order[16].clone())));
-    a.refresh(false);
-    pump_until(&|| a.starting.get() == Some(h.id()));
+    let start = || {
+        assert!(a.change(|c| c.queue.push(order[16].clone())));
+        a.refresh(false);
+        pump_until(&starting);
+    };
+    let click = |text: &str| {
+        Window::list_toplevels()
+            .iter()
+            .flat_map(descendants)
+            .filter_map(|w| w.downcast::<Button>().ok())
+            .find(|b| b.label().as_deref() == Some(text))
+            .unwrap()
+            .emit_clicked();
+    };
+
+    // An open details dialog cannot restore a cancelled queue entry.
+    start();
+    a.details(h.clone());
     a.toggle(h.clone());
+    click("Queue first");
+    assert!(Config::load()?.queue.is_empty());
+
+    // A stale completion must leave a newly queued entry for the same job alone.
+    assert!(a.change(|c| {
+        c.slots = 1;
+        c.queue.push(order[16].clone());
+    }));
     drain();
     assert!(h.is_paused());
+    assert_eq!(Config::load()?.queue, [order[16].clone()]);
+    a.toggle(h.clone());
+    assert!(a.change(|c| c.slots = 0));
+
+    // A newer resume overrides the cancellation while the worker is finishing.
+    start();
+    a.toggle(h.clone());
+    a.toggle(h.clone());
+    drain();
+    assert!(h.live().is_some());
+
+    // The bulk worker and the queue must not both pause the same job.
+    rt.block_on(s.pause(&h))?;
+    start();
+    click("Pause all");
+    drain();
+    pump_until(&|| jobs(&s).iter().all(|job| job.is_paused()));
     assert!(Config::load()?.queue.is_empty());
     win.close();
     Ok(())

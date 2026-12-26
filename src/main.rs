@@ -85,6 +85,11 @@ fn work<T: Send + 'static>(
     });
 }
 type Ui = Rc<App>;
+struct QueueStart {
+    job: Job,
+    // A user action has removed the entry and now owns its final state.
+    pause_requested: Option<bool>,
+}
 struct App {
     win: gtk::ApplicationWindow,
     session: Arc<Session>,
@@ -110,7 +115,7 @@ struct App {
     footer: Label,
     monitor: RefCell<Option<gio::FileMonitor>>,
     busy: Cell<bool>,
-    starting: Cell<Option<usize>>,
+    starting: RefCell<Option<QueueStart>>,
 }
 impl App {
     fn notify(self: &Ui, text: &str) {
@@ -221,13 +226,20 @@ impl App {
     }
     fn toggle(self: &Ui, h: Job) {
         let key = h.info_hash().as_string();
-        if self.cfg.borrow().queue.contains(&key) {
-            if !self.change(|c| c.queue.retain(|k| k != &key)) {
+        let queued = self.cfg.borrow().queue.contains(&key);
+        if queued && !self.change(|c| c.queue.retain(|k| k != &key)) {
+            return;
+        }
+        // While unpause is running, the engine can lag behind the last click.
+        if let Some(start) = self.starting.borrow_mut().as_mut()
+            && Arc::ptr_eq(&start.job, &h)
+        {
+            start.pause_requested = Some(queued || !start.pause_requested.unwrap_or(false));
+            if !queued {
                 return;
             }
-            if self.starting.get() == Some(h.id()) {
-                self.starting.set(None);
-            }
+        }
+        if queued {
             self.notify("Removed from queue");
             self.refresh(false);
             return;
@@ -428,7 +440,7 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
         footer,
         monitor: Default::default(),
         busy: Cell::new(false),
-        starting: Cell::new(None),
+        starting: RefCell::new(None),
     });
     let first = gtk::ToggleButton::with_label("All");
     let mut tab_buttons = Vec::with_capacity(choices.len());
@@ -507,14 +519,18 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
             if !app.change(|c| c.queue.clear()) {
                 return;
             }
-            if pause {
-                app.starting.set(None);
-            }
+            let starting = app.starting.borrow_mut().as_mut().map(|start| {
+                start.pause_requested = Some(pause);
+                start.job.clone()
+            });
             let s = app.session.clone();
             work(
                 &app.win,
                 async move {
                     for h in jobs(&s) {
+                        if starting.as_ref().is_some_and(|job| Arc::ptr_eq(job, &h)) {
+                            continue;
+                        }
                         if pause && !h.is_paused() {
                             s.pause(&h).await?
                         } else if !pause && h.is_paused() {

@@ -582,15 +582,17 @@ impl App {
                 continue;
             }
 
-            self.starting.set(Some(h.id()));
+            self.starting.replace(Some(QueueStart {
+                job: h.clone(),
+                pause_requested: None,
+            }));
             let s = self.session.clone();
             let job = h.clone();
             let task = tokio::spawn(async move { s.unpause(&job).await });
             // Give GTK a turn even when the worker finishes immediately.
             glib::timeout_future(Duration::from_millis(1)).await;
             let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
-            // Leave queue or Pause all may have won the race with unpause.
-            let cancelled = self.starting.take().is_none();
+            let requested = self.starting.take().and_then(|start| start.pause_requested);
             if !self
                 .session
                 .get(h.id().into())
@@ -600,11 +602,16 @@ impl App {
             }
             if let Err(e) = result {
                 error(&self.win, e);
-            } else if cancelled
-                && !h.is_paused()
-                && let Err(e) = self.session.pause(&h).await
-            {
-                error(&self.win, e);
+            }
+            if let Some(pause) = requested {
+                if pause
+                    && !h.is_paused()
+                    && let Err(e) = self.session.pause(&h).await
+                {
+                    error(&self.win, e);
+                }
+                // The user removed this entry. Leave any later edits alone.
+                continue;
             }
             let key = h.info_hash().as_string();
             if self.cfg.borrow().queue.contains(&key)
