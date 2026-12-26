@@ -523,14 +523,20 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
                 start.pause_requested = Some(pause);
                 start.job.clone()
             });
+            // The dispatcher applies the request to its in-flight job.
+            // Exclude that handle from the snapshot for this bulk command.
+            let jobs = move |session: &Session| {
+                let mut handles = engine::jobs(session);
+                if let Some(job) = starting {
+                    handles.retain(|h| !Arc::ptr_eq(h, &job));
+                }
+                handles
+            };
             let s = app.session.clone();
             work(
                 &app.win,
                 async move {
                     for h in jobs(&s) {
-                        if starting.as_ref().is_some_and(|job| Arc::ptr_eq(job, &h)) {
-                            continue;
-                        }
                         if pause && !h.is_paused() {
                             s.pause(&h).await?
                         } else if !pause && h.is_paused() {
