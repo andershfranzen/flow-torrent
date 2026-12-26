@@ -45,3 +45,10 @@ at least two seconds later. The retry uses the existing connection limit
 and lookup deadline. Run Flow's
 `trackerless_magnet_retries_a_rediscovered_disconnected_peer` test when
 updating this patch.
+
+## Flow torrent creation patch
+
+In `src/create_torrent_file.rs`, each active creation reuses up to 256 KiB
+across files to reduce read calls. When updating this patch, compare the
+bytes from `flow create` for a single file and a directory with a piece
+spanning two files.

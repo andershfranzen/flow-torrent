@@ -97,11 +97,11 @@ async fn create_torrent_raw<'a>(
         .piece_length
         .unwrap_or_else(|| choose_piece_length(&input_files));
 
-    // Calculate hashes etc.
-    const READ_SIZE: u32 = 8192; // todo: twea
-    let mut read_buf = vec![0; READ_SIZE as usize];
-
     let _permit = spawner.semaphore().acquire_owned().await?;
+
+    // Flow: amortize read latency with one reusable buffer per active creation.
+    let read_size = piece_length.min(256 * 1024);
+    let mut read_buf = vec![0; read_size as usize];
 
     let mut length = 0;
     let mut remaining_piece_length = piece_length;
@@ -117,7 +117,7 @@ async fn create_torrent_raw<'a>(
         );
 
         loop {
-            let max_bytes_to_read = remaining_piece_length.min(READ_SIZE) as usize;
+            let max_bytes_to_read = remaining_piece_length.min(read_size) as usize;
             // NOTE: we can't use the semaphore as Sha1 isn't Send at least on OSX.
             let size = spawner
                 .block_in_place(|| fd.read(&mut read_buf[..max_bytes_to_read]))
