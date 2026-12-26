@@ -71,6 +71,13 @@ impl Row {
         name.set_tooltip_text(Some(&title));
         let sub = label("", "dim");
         clip(&sub);
+        // Setting tooltip text on a mapped widget makes GTK pick the widget
+        // under the pointer again. Read the full subtitle on demand instead.
+        sub.set_has_tooltip(true);
+        sub.connect_query_tooltip(|label, _, _, _, tooltip| {
+            tooltip.set_text(Some(&label.text()));
+            true
+        });
         texts.append(&name);
         texts.append(&sub);
         identity.append(&texts);
@@ -195,8 +202,13 @@ impl Row {
         }
         self.badge.update(state.status);
         let text = state.subtitle(&self.tag);
-        self.sub.set_label(&text);
-        self.sub.set_tooltip_text(Some(&text));
+        if self.sub.label() != text {
+            self.sub.set_label(&text);
+            // Keep an open tooltip current even when the pointer stays still.
+            if self.sub.state_flags().contains(gtk::StateFlags::PRELIGHT) {
+                self.sub.trigger_tooltip_query();
+            }
+        }
         if state.paused {
             self.speed.set_label("—");
             self.time.set_label("");
