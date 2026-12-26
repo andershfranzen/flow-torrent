@@ -2,17 +2,6 @@ use super::*;
 use librqbit::{ListenerOptions, SessionOptions};
 use std::fs;
 
-fn descendants(root: &gtk::Widget) -> Vec<gtk::Widget> {
-    let mut result = vec![];
-    let mut next = root.first_child();
-    while let Some(w) = next {
-        next = w.next_sibling();
-        result.extend(descendants(&w));
-        result.push(w);
-    }
-    result
-}
-
 #[test]
 #[ignore = "Run under Xvfb with a private XDG_DATA_HOME"]
 fn dashboard() -> Result<()> {
@@ -627,6 +616,17 @@ fn dashboard() -> Result<()> {
     capture("magnet-ready", 1100, 720);
     win.close();
     Ok(())
+}
+
+fn descendants(root: &gtk::Widget) -> Vec<gtk::Widget> {
+    let mut result = vec![];
+    let mut next = root.first_child();
+    while let Some(w) = next {
+        next = w.next_sibling();
+        result.extend(descendants(&w));
+        result.push(w);
+    }
+    result
 }
 
 #[test]
