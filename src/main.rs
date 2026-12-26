@@ -8,7 +8,6 @@ mod transfers;
 use anyhow::Result;
 use engine::*;
 use gtk::{Box as Panel, Button, Label, Orientation::*, Window, gdk, gio, glib, prelude::*};
-use librqbit::Session;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
