@@ -799,6 +799,45 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fastresume_rejects_same_size_corruption() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("payload");
+        fs::create_dir(&folder)?;
+        let file = folder.join("file");
+        // A single piece is always checked, regardless of random sampling.
+        fs::write(&file, [42; 16384])?;
+        let torrent = root.path().join("file.torrent");
+        create(file.clone(), torrent.clone(), vec![]).await?;
+        let client = persistent_session(root.path(), &folder).await?;
+        let meta = inspect(client.clone(), torrent.display().to_string()).await?;
+        let hash = meta.info_hash;
+        let job = add(
+            client.clone(),
+            Arc::new(meta),
+            folder.clone(),
+            vec![0],
+            true,
+            true,
+        )
+        .await?;
+        job.wait_until_initialized().await?;
+        assert!(job.stats().finished);
+        client.stop().await;
+        drop(job);
+        drop(client);
+
+        fs::write(&file, [17; 16384])?;
+        let client = persistent_session(root.path(), &folder).await?;
+        let restored = client.get(hash.into()).context("missing torrent")?;
+        restored.wait_until_initialized().await?;
+        let stats = restored.stats();
+        assert_eq!(stats.total_bytes, 16384);
+        assert_eq!(stats.progress_bytes, 0);
+        assert!(!stats.finished);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn full_selection_survives_restart() -> Result<()> {
         let root = tempfile::tempdir()?;
         let source = root.path().join("files");
