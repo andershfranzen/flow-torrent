@@ -18,6 +18,7 @@ Built with Rust and GTK4. At home on a wide monitor or tucked beside your editor
 
 ## See what’s moving
 
+- **Keep your place when tiling.** Press <kbd>F9</kbd> to [hide the sidebar](screenshots/collapsed.png) in wide windows. A compact filter keeps your selection when the sidebar is hidden or the window is narrow. Flow follows the desktop’s light, dark and high-contrast settings.
 - **Follow the first byte.** See when peers are connecting, when data starts arriving and when the first piece passes verification. Live graphs sample traffic eight times a second.
 - **Make room for a call.** Schedule lower upload and download limits during work hours. Flow switches back automatically.
 - **Keep a long queue manageable.** Search by name, tag or hash. Move a transfer to the front, pause it with <kbd>Space</kbd> or press <kbd>Enter</kbd> to inspect files, peers and trackers.
@@ -26,6 +27,7 @@ Built with Rust and GTK4. At home on a wide monitor or tucked beside your editor
 [![Flow in a narrow tiled window beside settings for scheduled bandwidth limits](screenshots/layouts.png)](screenshots/narrow.png)
 
 <p align="center">
+  <a href="screenshots/day.png">Day appearance</a> ·
   <a href="screenshots/actions.png">Transfer menu</a> ·
   <a href="screenshots/review.png">File selection</a> ·
   <a href="screenshots/details.png">Transfer details</a> ·
@@ -99,4 +101,4 @@ Try a [Linux distribution torrent](https://archlinux.org/download/), resize the 
 
 ## License
 
-Flow is available under the [MIT License](LICENSE). The vendored [librqbit](vendor/librqbit/LICENSE) and [librqbit-dht](vendor/librqbit-dht/LICENSE) crates remain under the Apache License 2.0.
+Flow is available under the [MIT License](LICENSE). The Flow launcher icon and Horizon wallpapers in the screenshots come from A5OS. The vendored [librqbit](vendor/librqbit/LICENSE) and [librqbit-dht](vendor/librqbit-dht/LICENSE) crates remain under the Apache License 2.0.

@@ -1,3 +1,4 @@
+mod appearance;
 mod components;
 use components::*;
 mod dialogs;
@@ -44,6 +45,7 @@ fn icon(name: &str, tip: &str, action: impl Fn() + 'static) -> Button {
     let b = Button::from_icon_name(name);
     b.connect_clicked(move |_| action());
     b.set_tooltip_text(Some(tip));
+    b.update_property(&[gtk::accessible::Property::Label(tip)]);
     b.add_css_class("flat");
     b
 }
@@ -93,16 +95,20 @@ struct App {
     win: gtk::ApplicationWindow,
     session: UiSession,
     cfg: RefCell<Config>,
-    filter: Cell<usize>,
+    filter: gtk::DropDown,
+    filter_counts: [Label; FILTERS.len()],
+    content_width: Cell<i32>,
     query: gtk::SearchEntry,
     sort: gtk::DropDown,
     list: Panel,
+    list_transition: ListTransition,
     lookups: Panel,
     pending: RefCell<std::collections::HashSet<String>>,
     transfer_counts: Cell<transfers::TransferCounts>,
     lan_enabled: bool,
     nodes: Cell<Option<(usize, usize)>>,
-    empty: Panel,
+    empty: EmptyState,
+    bulk: Panel,
     rows: RefCell<HashMap<usize, Row>>,
     selected: Cell<Option<usize>>,
     metrics: Vec<Label>,
@@ -259,143 +265,215 @@ impl App {
         );
     }
 }
+const SIDEBAR_WIDTH: i32 = 216;
+const FILTERS: [(&str, &str); 5] = [
+    ("All", "view-list-symbolic"),
+    ("Active", "network-transmit-receive-symbolic"),
+    ("Paused", "media-playback-pause-symbolic"),
+    ("Complete", "object-select-symbolic"),
+    ("Queued", "document-open-recent-symbolic"),
+];
+
+// The compact picker owns the selection in both layouts.
+fn status_filters(a: &Ui, tabs: &Panel) {
+    let first = gtk::ToggleButton::new();
+    let mut tab_buttons = Vec::with_capacity(FILTERS.len());
+    for (i, (text, symbol)) in FILTERS.iter().enumerate() {
+        let b = if i == 0 {
+            first.clone()
+        } else {
+            let b = gtk::ToggleButton::new();
+            b.set_group(Some(&first));
+            b
+        };
+        let line = panel(false, 12);
+        line.append(&gtk::Image::from_icon_name(symbol));
+        let name = label(if i == 0 { "All transfers" } else { text }, "");
+        flex(&name);
+        line.append(&name);
+        line.append(&a.filter_counts[i]);
+        b.set_child(Some(&line));
+        b.add_css_class("flat");
+        b.add_css_class("tab");
+        let picker = a.filter.clone();
+        b.connect_toggled(move |b| {
+            if b.is_active() {
+                picker.set_selected(i as u32);
+            }
+        });
+        tabs.append(&b);
+        tab_buttons.push(b.downgrade());
+    }
+    first.set_active(true);
+    a.filter.connect_selected_notify(move |p| {
+        if let Some(b) = tab_buttons[p.selected() as usize].upgrade() {
+            b.set_active(true);
+        }
+    });
+}
+
 fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
+    win.add_css_class("flow");
+    win.set_icon_name(Some("flow"));
+    let titlebar = panel(false, 0);
+    let brand = label("Flow", "heading");
+    brand.set_xalign(0.5);
+    brand.set_width_request(SIDEBAR_WIDTH);
+    brand.add_css_class("transfer-sidebar");
+    let brand = slide(&brand);
+    titlebar.append(&brand);
     let header = gtk::HeaderBar::new();
-    header.set_height_request(56);
-    // Minimal GTK installations may lack the SVG loader.
-    let texture = gdk::Texture::from_bytes(&glib::Bytes::from_static(include_bytes!(
-        "../share/flow.svg"
-    )))
-    .ok();
-    let has_logo = texture.is_some();
-    let logo = gtk::Image::from_paintable(texture.as_ref());
-    logo.set_pixel_size(30);
-    header.pack_start(&logo);
-    let brand = label("Flow", "brand");
-    header.pack_start(&brand);
+    flex(&header);
+    let title = gtk::Stack::builder()
+        .hhomogeneous(false)
+        .transition_type(gtk::StackTransitionType::Crossfade)
+        .build();
+    for name in ["Flow", "Transfers"] {
+        let text = label(name, "heading");
+        text.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        title.add_named(&text, Some(name));
+    }
+    header.set_title_widget(Some(&title));
     header.set_decoration_layout(Some(":close"));
-    brand.set_visible(false);
-    header.set_title_widget(Some(&label("", "")));
-    win.set_titlebar(Some(&header));
-    let outer = panel(true, 18);
-    pad(&outer, 20);
-    let viewport = gtk::ScrolledWindow::builder().child(&outer).build();
+    let sidebar_toggle = Button::from_icon_name("sidebar-show-symbolic");
+    sidebar_toggle.add_css_class("flat");
+    sidebar_toggle.set_tooltip_text(Some("Toggle sidebar   F9"));
+    sidebar_toggle.update_property(&[gtk::accessible::Property::Label("Toggle sidebar")]);
+    header.pack_start(&sidebar_toggle);
+    titlebar.append(&header);
+    // Keep the previous layout's minimum width from constraining the next
+    // allocation when the compositor tiles a wide window into a narrow one.
+    let chrome = gtk::ScrolledWindow::builder()
+        .child(&titlebar)
+        .min_content_width(240)
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .build();
+    win.set_titlebar(Some(&chrome));
+
+    let split = panel(false, 0);
+    let tabs = panel(true, 4);
+    tabs.add_css_class("navigation");
+    let sidebar = scroll(&tabs);
+    sidebar.add_css_class("transfer-sidebar");
+    sidebar.set_hexpand(false);
+    sidebar.set_width_request(SIDEBAR_WIDTH);
+    let sidebar = slide(&sidebar);
+    split.append(&sidebar);
+    let outer = panel(true, 16);
+    flex(&outer);
+    split.append(&outer);
+    let viewport = gtk::ScrolledWindow::builder().child(&split).build();
     let shell = gtk::Overlay::new();
     shell.set_child(Some(&viewport));
     win.set_child(Some(&shell));
     let cards = panel(false, 12);
-    cards.set_vexpand(false);
+    cards.set_homogeneous(true);
     outer.append(&cards);
     let rates = panel(false, 12);
     let summary = panel(false, 12);
+    summary.add_css_class("summary");
     cards.append(&rates);
     cards.append(&summary);
     rates.set_homogeneous(true);
     summary.set_homogeneous(true);
     let mut gauges = vec![];
+    let mut rate_notes = vec![];
     let (mut metrics, mut notes, mut graphs) = (vec![], vec![], vec![]);
-    for (i, title) in ["↓   Download", "↑   Upload", "Queue", "Data on disk"]
-        .iter()
-        .enumerate()
+    let queue_title = label("Download queue", "heading");
+    for (i, (t, symbol, color)) in [
+        (
+            label("Download", "heading"),
+            "folder-download-symbolic",
+            "download",
+        ),
+        (
+            label("Upload", "heading"),
+            "folder-download-symbolic",
+            "seed",
+        ),
+        (queue_title.clone(), "document-open-recent-symbolic", "dim"),
+        (
+            label("Data on disk", "heading"),
+            "drive-harddisk-symbolic",
+            "dim",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        let card = panel(true, 8);
+        let card = panel(true, 5);
         card.add_css_class("card");
         flex(&card);
         let heading = panel(false, 6);
-        let t = label(
-            title,
-            match i {
-                0 => "mint",
-                1 => "coral",
-                _ => "",
-            },
-        );
+        let image = gtk::Image::from_icon_name(symbol);
+        image.add_css_class(color);
+        heading.append(&image);
+        t.set_ellipsize(gtk::pango::EllipsizeMode::End);
         flex(&t);
-        heading.append(&t);
         let n = label("", "dim");
+        let m = label("", "metric");
+        m.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        n.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        heading.append(&t);
         if i < 2 {
-            heading.append(&n)
+            let note = slide(&n);
+            note.set_transition_type(gtk::RevealerTransitionType::SlideLeft);
+            heading.append(&note);
+            rate_notes.push(note);
         }
         card.append(&heading);
-        let m = label("", "metric");
         card.append(&m);
         if i < 2 {
             let g = History::new(i == 0);
             card.append(&g.widget);
             graphs.push(g);
+            rates.append(&card);
         } else {
             let gauge = Meter::new();
-            gauge.widget.add_css_class("summary");
             card.append(&gauge.widget);
             gauges.push(gauge);
-            n.set_valign(gtk::Align::End);
-            n.set_vexpand(true);
-            card.append(&n)
+            card.append(&n);
+            summary.append(&card);
         }
         metrics.push(m);
         notes.push(n);
-        if i < 2 {
-            rates.append(&card)
-        } else {
-            summary.append(&card)
-        }
     }
-    let tools = panel(false, 5);
-    outer.append(&tools);
-    let tabs = panel(false, 3);
-    tools.append(&tabs);
-    let controls = panel(false, 6);
-    tools.append(&controls);
-    let choices = ["All", "Active", "Paused", "Complete", "Queued"];
-    let picker = gtk::DropDown::from_strings(&choices);
-    let filters = panel(false, 5);
-    filters.append(&picker);
-    let search = panel(false, 6);
-    flex(&search);
-    controls.append(&search);
-    controls.append(&filters);
+    let controls = panel(false, 8);
+    controls.add_css_class("transfer-controls");
+    outer.append(&controls);
     let query = gtk::SearchEntry::new();
-    query.set_placeholder_text(Some("Search name or tag"));
+    query.set_placeholder_text(Some("Search transfers"));
+    query.set_tooltip_text(Some("Search by name, tag or hash   Ctrl+F"));
     flex(&query);
+    controls.append(&query);
+    let filters = panel(false, 0);
+    controls.append(&filters);
+    let picker = gtk::DropDown::from_strings(&FILTERS.map(|(name, _)| name));
+    let status_menu = slide(&picker);
+    filters.append(&status_menu);
     let sort = gtk::DropDown::from_strings(&["Newest", "Name", "Size", "Speed"]);
-    let dropdown_width = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
-    dropdown_width.add_widget(&sort);
-    dropdown_width.add_widget(&picker);
+    filters.append(&sort);
     sort.set_tooltip_text(Some("Sort transfers"));
     picker.set_tooltip_text(Some("Filter by status"));
+
     let list = panel(true, 0);
+    list.set_accessible_role(gtk::AccessibleRole::List);
     list.set_valign(gtk::Align::Start);
-    let table = panel(true, 0);
-    table.add_css_class("table");
     let body = panel(true, 0);
     let lookups = panel(true, 0);
     body.append(&lookups);
     body.append(&list);
     let transfers = scroll(&body);
     transfers.set_min_content_height(190);
-    table.append(&transfers);
-    let empty = panel(true, 12);
-    empty.set_vexpand(true);
-    empty.set_valign(gtk::Align::Center);
-    empty.set_halign(gtk::Align::Center);
-    let art = gtk::Image::from_paintable(texture.as_ref());
-    art.set_pixel_size(58);
-    empty.append(&art);
-    let title = label("No transfers to show", "title");
-    title.set_xalign(0.5);
-    empty.append(&title);
-    let hint = label(
-        "Drop a torrent here or paste a magnet link with Ctrl+V",
-        "dim",
-    );
-    hint.set_wrap(true);
-    hint.set_justify(gtk::Justification::Center);
-    pad(&hint, 4);
-    empty.append(&hint);
+    transfers.add_css_class("table");
+    let empty = EmptyState::new();
+    body.append(&empty.widget);
     let overlay = gtk::Overlay::new();
     overlay.set_vexpand(true);
-    overlay.set_child(Some(&table));
-    overlay.add_overlay(&empty);
+    overlay.set_child(Some(&transfers));
+    let list_transition = ListTransition::new(&overlay, &transfers);
     let message = label("", "toast");
     let toast = gtk::Revealer::builder()
         .child(&message)
@@ -425,11 +503,15 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
         pending: Default::default(),
         transfer_counts: Default::default(),
         cfg: RefCell::new(cfg),
-        filter: Cell::new(0),
+        filter: picker.clone(),
+        filter_counts: FILTERS.map(|_| label("", "dim")),
+        content_width: Cell::new(0),
         sort: sort.clone(),
         query: query.clone(),
         list,
-        empty: empty.clone(),
+        list_transition,
+        empty,
+        bulk: bulk.clone(),
         rows: Default::default(),
         selected: Cell::new(None),
         metrics,
@@ -444,77 +526,92 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
         busy: Cell::new(false),
         starting: RefCell::new(None),
     });
-    let first = gtk::ToggleButton::with_label("All");
-    let mut tab_buttons = Vec::with_capacity(choices.len());
-    for (i, text) in choices.iter().enumerate() {
-        let b = if i == 0 {
-            first.clone()
-        } else {
-            let b = gtk::ToggleButton::with_label(text);
-            b.set_group(Some(&first));
-            b
-        };
-        b.add_css_class("tab");
-        let a = a.clone();
-        let picker = picker.clone();
-        b.connect_toggled(move |b| {
-            if b.is_active() {
-                a.filter.set(i);
-                fade(&a.list);
-                picker.set_selected(i as u32);
-                a.refresh(false)
+    status_filters(&a, &tabs);
+    let weak = Rc::downgrade(&a);
+    transfers
+        .vadjustment()
+        .connect_page_size_notify(move |adj| {
+            if let Some(app) = weak.upgrade() {
+                app.empty.adapt(adj.page_size() as i32);
             }
         });
-        tabs.append(&b);
-        tab_buttons.push(b.downgrade());
+    let app = a.clone();
+    let update_results = move || {
+        app.list_transition.begin();
+        app.refresh(false);
+    };
+    for dropdown in [&picker, &sort] {
+        let update = update_results.clone();
+        dropdown.connect_selected_notify(move |_| update());
     }
-    first.set_active(true);
-    picker.connect_selected_notify(move |p| {
-        if let Some(b) = tab_buttons[p.selected() as usize].upgrade() {
-            b.set_active(true);
+    query.connect_search_changed(move |_| update_results());
+    let plus = Button::from_icon_name("list-add-symbolic");
+    plus.add_css_class("suggested-action");
+    plus.set_tooltip_text(Some("Add transfer   Ctrl+N"));
+    plus.update_property(&[gtk::accessible::Property::Label("Add transfer")]);
+    let app = a.clone();
+    plus.connect_clicked(move |_| app.add_dialog(String::new()));
+    plus.add_css_class("accent");
+    plus.set_valign(gtk::Align::Center);
+    header.pack_start(&plus);
+    let app = a.clone();
+    a.empty.action.connect_clicked(move |_| {
+        if app.rows.borrow().is_empty() {
+            app.pick_file();
+        } else {
+            app.query.set_text("");
+            app.filter.set_selected(0);
+            app.refresh(false);
+            app.query.grab_focus();
         }
     });
-    search.append(&query);
-    filters.append(&sort);
-    let app = a.clone();
-    query.connect_search_changed(move |_| app.refresh(false));
-    let app = a.clone();
-    sort.connect_selected_notify(move |_| app.refresh(false));
-    let app = a.clone();
-    let plus = button("＋  Add", move || app.add_dialog(String::new()));
-    plus.add_css_class("accent");
-    filters.append(&plus);
-    let app = a.clone();
-    let open = button("Open torrent file", move || app.pick_file());
-    open.set_halign(gtk::Align::Center);
-    empty.append(&open);
-    let shortcuts = panel(false, 6);
+    let shortcuts = panel(false, 2);
     header.pack_end(&shortcuts);
     let menu = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
         .tooltip_text("Flow menu")
+        .has_frame(false)
         .build();
     menu.set_valign(gtk::Align::Center);
     let popover = gtk::Popover::new();
-    let options = panel(true, 4);
+    popover.set_has_arrow(false);
+    let options = panel(true, 2);
     popover.set_child(Some(&options));
     menu.set_popover(Some(&popover));
     header.pack_end(&menu);
-    for (name, tip, run) in [
+    let open = panel(false, 0);
+    header.pack_start(&open);
+    for (group, name, tip, key, run) in [
         (
+            &open,
             "document-open-symbolic",
-            "Open torrent  Ctrl+O",
+            "Open torrent",
+            "Ctrl+O",
             App::pick_file as fn(&Ui),
         ),
-        ("document-new-symbolic", "Create torrent", App::creator),
-        ("emblem-system-symbolic", "Settings", App::preferences),
+        (
+            &shortcuts,
+            "document-new-symbolic",
+            "Create torrent",
+            "",
+            App::creator,
+        ),
+        (
+            &shortcuts,
+            "emblem-system-symbolic",
+            "Settings",
+            "",
+            App::preferences,
+        ),
     ] {
         let app = a.clone();
-        shortcuts.append(&icon(name, tip, move || run(&app)));
+        let tooltip = format!("{tip}   {key}");
+        group.append(&icon(name, tooltip.trim_end(), move || run(&app)));
         let app = a.clone();
-        options.append(&menu_item(&popover, name, tip, "", move || run(&app)));
+        options.append(&menu_item(&popover, name, tip, key, move || run(&app)));
     }
     shortcuts.set_visible(false);
+    open.set_visible(false);
     for (name, pause) in [("Resume all", false), ("Pause all", true)] {
         let app = a.clone();
         let b = button(name, move || {
@@ -549,65 +646,90 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
     }
     let app = a.clone();
     let resize = gtk::DrawingArea::new();
-    let last_width = Cell::new(0);
     resize.set_can_target(false);
     shell.add_overlay(&resize);
-    resize.connect_resize(move |_, width, height| {
-        let narrow = width < 610;
-        let condensed = width < 480;
+    let toggle = sidebar_toggle.clone();
+    let layout = Rc::new(move |width: i32, height: i32, animate: bool| {
+        let wide = width >= 980;
+        let expanded = wide && app.cfg.borrow().sidebar;
+        toggle.set_visible(wide);
+        toggle.update_state(&[gtk::accessible::State::Expanded(Some(expanded))]);
+        let condensed = width < 510;
         shortcuts.set_visible(!condensed);
+        open.set_visible(!condensed);
         menu.set_visible(condensed);
-        brand.set_visible(width > 235);
-        logo.set_visible(has_logo && width > 200);
+        // Only animate intentional toggles. Tiling and first layout are immediate.
+        app.list_transition.finish();
+        let duration = if animate { 190 } else { 0 };
+        for (panel, show) in [
+            (&brand, expanded),
+            (&sidebar, expanded),
+            (&status_menu, !expanded),
+        ] {
+            panel.set_transition_duration(duration);
+            panel.set_reveal_child(show);
+        }
+        title.set_transition_duration(duration);
+        title.set_visible_child_name(if expanded { "Transfers" } else { "Flow" });
         header.set_decoration_layout(if condensed { Some(":close") } else { None });
-        let tiny = width < 380;
-        let short = height < 425 || (width < 760 && height < 550);
+        let width = if expanded {
+            width - SIDEBAR_WIDTH
+        } else {
+            width
+        };
+        let old = app.content_width.replace(width);
+        let narrow = width < 610;
+        let stacked = width < 740;
+        let short = height < 455 || (stacked && height < 575);
         let orientation = |stack| if stack { Vertical } else { Horizontal };
-        pad(&outer, if narrow { 10 } else { 20 });
-        outer.set_spacing(if width < 980 || short { 10 } else { 18 });
-        cards.set_orientation(orientation(width < 760));
-        cards.set_spacing(if narrow { 8 } else { 12 });
-        for group in [&rates, &summary] {
-            group.set_orientation(orientation(width < 310));
-            group.set_spacing(if narrow { 8 } else { 12 });
-        }
-        if width < 980 || short {
-            outer.add_css_class("compact")
+        let compact = narrow || short || (stacked && height < 660);
+        let inset = if narrow { 12 } else { 20 };
+        pad(&outer, inset);
+        outer.set_margin_top(if compact { 8 } else { 16 });
+        outer.set_margin_bottom(if compact { 8 } else { 12 });
+        outer.set_spacing(if compact { 8 } else { 16 });
+        if compact {
+            outer.add_css_class("compact");
         } else {
-            outer.remove_css_class("compact")
+            outer.remove_css_class("compact");
         }
-        if tiny {
-            outer.add_css_class("tiny")
+        if width < 380 {
+            outer.add_css_class("tiny");
         } else {
-            outer.remove_css_class("tiny")
+            outer.remove_css_class("tiny");
         }
-        for n in app.notes.iter().take(2) {
-            n.set_visible((560..760).contains(&width) || width >= 1030)
+        // Keep the four metrics together, independent of sidebar visibility.
+        let gap = if compact { 8 } else { 12 };
+        cards.set_orientation(orientation(stacked));
+        cards.set_spacing(gap);
+        rates.set_spacing(gap);
+        summary.set_spacing(gap);
+        summary.set_visible(!stacked || height >= 420);
+        let columns = if stacked { 2 } else { 4 };
+        let cell_width = (width - 2 * inset - (columns - 1) * gap) / columns;
+        queue_title.set_label(if cell_width < 180 {
+            "Queue"
+        } else {
+            "Download queue"
+        });
+        let details = !stacked || height >= 520;
+        for note in &rate_notes {
+            note.set_transition_duration(duration);
+            note.set_reveal_child(cell_width >= 245);
         }
         for g in &app.graphs {
-            g.widget.set_visible(height > 430);
-            g.widget
-                .set_content_height(if width < 980 || short { 22 } else { 44 });
+            g.widget.set_visible(details);
+            g.widget.set_content_height(if compact { 24 } else { 30 });
         }
-        summary.set_visible(!short);
         for n in app.notes.iter().skip(2) {
-            n.set_visible(width >= 385);
+            n.set_visible(details && cell_width >= 165);
         }
-        cards.set_visible(height >= 270 && (width >= 310 || height >= 610));
-        transfers.set_min_content_height(if height < 460 { 105 } else { 190 });
-        if height < 410 {
-            outer.add_css_class("shallow")
-        } else {
-            outer.remove_css_class("shallow")
-        }
-        art.set_visible(has_logo && height >= 460);
-        hint.set_visible(height >= 460);
-
-        controls.set_orientation(orientation(width < 570));
-        tabs.set_visible(width >= 860);
-        picker.set_visible(width < 860);
-        filters.set_orientation(orientation(width < 320));
-        filters.set_homogeneous(width < 570);
+        cards.set_visible(height >= 300 && width >= 310);
+        transfers.set_min_content_height(if short { 105 } else { 190 });
+        controls.set_orientation(orientation(width < 530));
+        filters.set_homogeneous(width < 530);
+        filters.set_spacing(if width < 530 { 8 } else { 0 });
+        picker.set_margin_end(if width < 530 { 0 } else { 8 });
         bottom.set_orientation(orientation(width < 710));
         bulk.set_homogeneous(width < 710);
         let mut next = app.lookups.first_child();
@@ -620,7 +742,6 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
                 }
             }
         }
-        let old = last_width.replace(width);
         if old != width {
             for row in app.rows.borrow().values() {
                 row.adapt(width)
@@ -630,6 +751,19 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
         if (old < 530) != (width < 530) || transfers::brief(old) != transfers::brief(width) {
             let app = app.clone();
             glib::idle_add_local_once(move || app.refresh(false));
+        }
+    });
+    // A manual toggle changes the available space without resizing the window.
+    let relayout = Rc::downgrade(&layout);
+    resize.connect_resize(move |_, width, height| layout(width, height, false));
+    let frame = resize.downgrade();
+    let app = Rc::downgrade(&a);
+    sidebar_toggle.connect_clicked(move |_| {
+        if let (Some(app), Some(frame), Some(layout)) =
+            (app.upgrade(), frame.upgrade(), relayout.upgrade())
+            && app.change(|cfg| cfg.sidebar = !cfg.sidebar)
+        {
+            layout(frame.width(), frame.height(), true);
         }
     });
     let keys = gtk::EventControllerKey::new();
@@ -646,6 +780,8 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
                 gdk::Key::v => app.paste_transfer(),
                 _ => return glib::Propagation::Proceed,
             }
+        } else if k == gdk::Key::F9 && sidebar_toggle.is_visible() {
+            sidebar_toggle.emit_clicked();
         } else if let Some(h) = app.selected.get().and_then(|id| app.session.get(id.into())) {
             match k {
                 gdk::Key::space => app.toggle(h),
@@ -703,6 +839,9 @@ fn build(win: &gtk::ApplicationWindow, s: Arc<Session>, cfg: Config) -> Ui {
         app.refresh(true);
         glib::ControlFlow::Continue
     });
+    a.refresh(false);
+    // Keep Ctrl+V available for magnets until the user enters the search field.
+    gtk::prelude::GtkWindowExt::set_focus(win, Some(&plus));
     win.present();
     a.monitor();
     a
@@ -747,13 +886,7 @@ fn main() -> Result<()> {
     let current: Rc<RefCell<Option<Ui>>> = Default::default();
     let state = current.clone();
     app.connect_startup(move |app| {
-        let css = gtk::CssProvider::new();
-        css.load_from_string(include_str!("style.css"));
-        gtk::style_context_add_provider_for_display(
-            &gdk::Display::default().unwrap(),
-            &css,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
+        appearance::install();
         let win = gtk::ApplicationWindow::builder()
             .application(app)
             .title("Flow")

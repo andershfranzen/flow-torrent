@@ -1,0 +1,22 @@
+/* Loaded only when the desktop allows animation. */
+.flow button, .flow .row, .flow check, .flow switch, .flow .badge,
+.flow progressbar progress, .flow popover listview row {
+    transition: background-color 120ms ease-out, color 120ms ease-out,
+                box-shadow 120ms ease-out, opacity 120ms ease-out;
+}
+.flow button.tab image, .flow .segments button label {
+    transition: color 120ms ease-out;
+}
+.flow button.image-button > image {
+    transition: transform 110ms ease-out;
+}
+.flow button.image-button:active > image {
+    transform: scale(.9);
+}
+@keyframes flow-enter {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+.flow .dialog-content, .flow .lookup {
+    animation: flow-enter 160ms ease-out;
+}

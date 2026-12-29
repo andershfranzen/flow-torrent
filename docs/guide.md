@@ -10,13 +10,22 @@
 | Ctrl+N | Add a link, hash or path |
 | Ctrl+V | Add a magnet or hash immediately when focus is outside a text field |
 | Ctrl+F | Find a transfer by name, tag or hash |
+| F9 | Show or hide the sidebar in a wide window |
 | Space | Pause or resume the selected transfer |
 | Enter | Show details for the selected transfer |
 | Delete | Show removal options |
 | Escape | Close a dialog |
 | Ctrl+Q | Quit |
 
+Use **+** in the title bar to add a magnet link, hash or torrent file.
+
 Click a row to select it. Double-click to inspect files, peers and trackers. Right-click or use the three-dot menu to open a folder, copy a magnet or export metadata. Tracker URLs may contain private access information. Check them before sharing a magnet or torrent.
+
+Choose a status in the sidebar to filter transfers. Use the sidebar button beside **+** or press **F9** to hide it. Flow remembers your choice for wide windows. When the sidebar is hidden or the window is narrow, the status menu next to the sort order keeps your selection. The sidebar counts cover the whole session, even during a search. If [nothing matches](../screenshots/no-results.png), **Clear filters** resets both the search and the status.
+
+In a narrow window, open the menu in the title bar to find **Open torrent**, **Create torrent** and **Settings**.
+
+On A5OS, Flow follows the Day or Dusk appearance and your chosen accent color. High contrast uses the desktop palette. If you turn off desktop animations, the sidebar, filters and progress bars update immediately.
 
 ## Transfer behavior
 

@@ -89,6 +89,7 @@ impl std::ops::Deref for UiSession {
 #[serde(default)]
 pub struct Config {
     pub folder: PathBuf,
+    pub sidebar: bool,
     pub down: u32,
     pub up: u32,
     pub port: u16,
@@ -116,6 +117,7 @@ impl Default for Config {
                 .download_dir()
                 .map(Path::to_owned)
                 .unwrap_or_else(|| user.home_dir().join("Downloads")),
+            sidebar: true,
             down: 0,
             up: 0,
             port: 0,

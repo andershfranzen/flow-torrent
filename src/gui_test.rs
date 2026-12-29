@@ -2,16 +2,6 @@ use super::*;
 use librqbit::{ListenerOptions, SessionOptions};
 use std::fs;
 
-fn load_style() {
-    let css = gtk::CssProvider::new();
-    css.load_from_string(include_str!("style.css"));
-    gtk::style_context_add_provider_for_display(
-        &gdk::Display::default().unwrap(),
-        &css,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
-}
-
 #[test]
 #[ignore = "Run under Xvfb with a private XDG_DATA_HOME"]
 fn dashboard() -> Result<()> {
@@ -51,6 +41,129 @@ fn dashboard() -> Result<()> {
     };
     fs::create_dir(root.join("peer"))?;
     fs::create_dir(&cfg.folder)?;
+    let app = gtk::Application::builder()
+        .application_id("io.flowtorrent.Test")
+        .build();
+    app.register(gio::Cancellable::NONE)?;
+    appearance::install();
+    let win = gtk::ApplicationWindow::builder()
+        .application(&app)
+        .title("Flow")
+        .default_width(1140)
+        .default_height(740)
+        .build();
+    let a = build(&win, s.clone(), cfg.clone());
+    let pump = |ms| {
+        let event_loop = glib::MainLoop::new(None, false);
+        let done = event_loop.clone();
+        glib::timeout_add_local_once(Duration::from_millis(ms), move || done.quit());
+        event_loop.run();
+    };
+    pump(350);
+    let capture = |name: &str, width: i32, height: i32| {
+        if let Ok(folder) = std::env::var("FLOW_SIZES") {
+            let status = std::process::Command::new("import")
+                .args([
+                    "-window",
+                    "root",
+                    "-crop",
+                    &format!("{width}x{height}+0+0"),
+                    "+repage",
+                    &format!("{folder}/{name}.png"),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    };
+    assert!(a.empty.widget.is_mapped());
+    assert_eq!(a.empty.action.label().as_deref(), Some("Open torrent file"));
+    assert!(!a.bulk.is_sensitive());
+    capture("home", 1140, 740);
+    let toolbar_button = |icon: &str| {
+        descendants(win.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<Button>().ok())
+            .find(|b| b.icon_name().as_deref() == Some(icon))
+            .unwrap()
+    };
+    let add_button = toolbar_button("list-add-symbolic");
+    let sidebar_toggle = toolbar_button("sidebar-show-symbolic");
+    let status_menu = a
+        .filter
+        .parent()
+        .unwrap()
+        .downcast::<gtk::Revealer>()
+        .unwrap();
+    let previous = descendants(win.upcast_ref())
+        .into_iter()
+        .find_map(|w| w.downcast::<gtk::Picture>().ok())
+        .unwrap();
+    assert!(!previous.can_target());
+    let check_cards = |stacked: bool| {
+        let positions: Vec<_> = a
+            .metrics
+            .iter()
+            .map(|metric| {
+                assert!(metric.is_mapped());
+                metric.compute_bounds(&win).unwrap().y()
+            })
+            .collect();
+        assert_eq!(positions[0], positions[1]);
+        assert_eq!(positions[2], positions[3]);
+        assert_eq!(positions[0] < positions[2], stacked);
+    };
+    let tabs = descendants(win.upcast_ref())
+        .into_iter()
+        .filter(|w| w.has_css_class("tab"))
+        .filter_map(|w| w.downcast::<gtk::ToggleButton>().ok())
+        .collect::<Vec<_>>();
+    assert_eq!(tabs.len(), FILTERS.len());
+    // Both the sidebar and the compact picker should leave the toolbar in place.
+    for width in [1140, 820, 365] {
+        win.set_default_size(width, 740);
+        pump(150);
+        assert!(add_button.is_mapped() && add_button.label().is_none());
+        check_cards(width == 365);
+        assert_eq!(sidebar_toggle.is_mapped(), width == 1140);
+        let geometry = || {
+            (
+                a.query.compute_bounds(&win).unwrap(),
+                a.sort.compute_bounds(&win).unwrap(),
+                a.filter
+                    .is_mapped()
+                    .then(|| a.filter.compute_bounds(&win).unwrap()),
+            )
+        };
+        let initial = geometry();
+        for (index, tab) in tabs.iter().enumerate() {
+            if tab.is_mapped() {
+                tab.emit_clicked();
+            } else {
+                a.filter.set_selected(index as u32);
+            }
+            pump(75);
+            assert!(tab.is_active());
+            assert_eq!(
+                geometry(),
+                initial,
+                "toolbar shifted at {width} on {}",
+                FILTERS[index].0
+            );
+        }
+        a.filter.set_selected(0);
+        for index in [1, 2, 3, 0] {
+            a.sort.set_selected(index);
+            pump(75);
+            assert_eq!(
+                geometry(),
+                initial,
+                "toolbar shifted at {width} on sort {index}"
+            );
+        }
+    }
+    win.set_default_size(1140, 740);
+    pump(200);
     rt.block_on(async {
         for (i, (name, len, tag)) in [
             ("Ocean currents • North Atlantic", 120, "Data"),
@@ -106,26 +219,19 @@ fn dashboard() -> Result<()> {
         }
         Ok::<_, anyhow::Error>(())
     })?;
-    let app = gtk::Application::builder()
-        .application_id("io.flowtorrent.Test")
-        .build();
-    app.register(gio::Cancellable::NONE)?;
-    load_style();
-    let win = gtk::ApplicationWindow::builder()
-        .application(&app)
-        .title("Flow")
-        .default_width(1140)
-        .default_height(740)
-        .build();
-    let a = build(&win, s.clone(), cfg);
-    let pump = |ms| {
-        let event_loop = glib::MainLoop::new(None, false);
-        let done = event_loop.clone();
-        glib::timeout_add_local_once(Duration::from_millis(ms), move || done.quit());
-        event_loop.run();
-    };
+    a.cfg.borrow_mut().tags = cfg.tags;
+    a.refresh(false);
     pump(350);
     assert_eq!(a.rows.borrow().len(), 5);
+    assert!(a.bulk.is_sensitive());
+    assert!(!a.filter.is_mapped());
+    assert_eq!(a.filter_counts[0].label(), "5");
+    assert_eq!(a.filter_counts[2].label(), "1");
+    assert!(
+        !a.query
+            .state_flags()
+            .contains(gtk::StateFlags::FOCUS_WITHIN)
+    );
     let before = a.graphs[0].sample_count();
     pump(1000);
     let samples = a.graphs[0].sample_count().saturating_sub(before);
@@ -145,13 +251,81 @@ fn dashboard() -> Result<()> {
             .filter(|r| r.base.is_visible())
             .count()
     };
+    tabs[2].emit_clicked();
+    assert_eq!(a.filter.selected(), 2);
+    assert_eq!(visible_count(), 1);
+    assert!(alpine_row.is_visible());
+    let expanded_width = a.content_width.get();
+    if win.settings().is_gtk_enable_animations() {
+        assert!(previous.paintable().is_some());
+    }
+    sidebar_toggle.emit_clicked();
+    pump(300);
+    assert!(previous.paintable().is_none());
+    assert!(status_menu.is_child_revealed());
+    assert!(!Config::load()?.sidebar);
+    check_cards(false);
+    assert_eq!(a.content_width.get(), expanded_width + SIDEBAR_WIDTH);
+    assert!(a.filter.is_mapped() && !tabs[2].is_mapped());
+    assert_eq!(a.filter.selected(), 2);
+    assert_eq!(visible_count(), 1);
+    assert!(alpine_row.is_mapped());
+    win.set_default_size(365, 525);
+    pump(350);
+    assert!(
+        win.width() <= 365,
+        "sidebar blocked tiling at {} px",
+        win.width()
+    );
+    assert!(a.filter.is_mapped());
+    assert_eq!(a.filter.selected(), 2);
+    assert!(!tabs[2].is_mapped());
+    a.filter.set_selected(4);
+    assert_eq!(visible_count(), 0);
+    assert!(tabs[4].is_active());
+    win.set_default_size(1140, 740);
+    pump(350);
+    assert!(a.filter.is_mapped() && !tabs[4].is_mapped());
+    sidebar_toggle.emit_clicked();
+    pump(300);
+    assert!(Config::load()?.sidebar);
+    assert_eq!(a.content_width.get(), expanded_width);
+    assert!(tabs[4].is_mapped());
+    assert!(tabs[4].is_active());
+    capture("no-results", 1140, 740);
+    assert_eq!(a.empty.action.label().as_deref(), Some("Clear filters"));
+    a.query.set_text("missing");
+    a.empty.action.emit_clicked();
+    assert!(a.query.text().is_empty());
+    assert!(tabs[0].is_active());
+    assert_eq!(visible_count(), 5);
+    // A rapid reversal must settle on the most recent choice. Reduced
+    // motion must not leave the previous result obscuring the live list.
+    sidebar_toggle.emit_clicked();
+    pump(50);
+    sidebar_toggle.emit_clicked();
+    pump(300);
+    assert!(!status_menu.is_child_revealed());
+    let settings = win.settings();
+    let animations = settings.is_gtk_enable_animations();
+    settings.set_gtk_enable_animations(false);
+    sidebar_toggle.emit_clicked();
+    assert!(status_menu.is_child_revealed());
+    a.filter.set_selected(2);
+    assert!(previous.paintable().is_none());
+    assert_eq!(visible_count(), 1);
+    a.filter.set_selected(0);
+    sidebar_toggle.emit_clicked();
+    assert!(!status_menu.is_child_revealed());
+    settings.set_gtk_enable_animations(animations);
     for query in ["Alpine", "MAPS", &key.to_uppercase()] {
         a.query.set_text(query);
         a.refresh(false);
         assert_eq!(visible_count(), 1);
         assert!(alpine_row.is_visible());
     }
-    a.select(id);
+    assert!(alpine_row.grab_focus());
+    assert_eq!(a.selected.get(), Some(id));
     assert!(alpine_row.has_css_class("selected"));
     a.query.set_text("Terrain data");
     a.refresh(false);
@@ -171,7 +345,7 @@ fn dashboard() -> Result<()> {
     a.cfg.borrow_mut().tags.insert(key.clone(), "Maps".into());
     a.query.set_text("");
     a.cfg.borrow_mut().queue.push(key);
-    a.filter.set(4);
+    a.filter.set_selected(4);
     a.refresh(false);
     assert_eq!(visible_count(), 1);
     assert_eq!(
@@ -179,7 +353,7 @@ fn dashboard() -> Result<()> {
         Some("media-playback-stop-symbolic")
     );
     a.cfg.borrow_mut().queue.clear();
-    a.filter.set(0);
+    a.filter.set_selected(0);
     a.sort.set_selected(1);
     assert!(alpine_row.prev_sibling().is_none());
     assert_eq!(
@@ -194,6 +368,7 @@ fn dashboard() -> Result<()> {
     assert!(a.rows.borrow()[&largest.id()].base.prev_sibling().is_none());
     a.sort.set_selected(0);
     assert_eq!(visible_count(), 5);
+    gtk::prelude::GtkWindowExt::set_focus(&win, gtk::Widget::NONE);
     if let Ok(path) = std::env::var("FLOW_CAPTURE") {
         for i in 0..std::env::var("FLOW_SECONDS")
             .ok()
@@ -208,6 +383,10 @@ fn dashboard() -> Result<()> {
             .args(["-window", "root", "-crop", "1140x740+0+0", "+repage", &path])
             .status()?;
         assert!(status.success());
+        sidebar_toggle.emit_clicked();
+        pump(300);
+        capture("collapsed", 1140, 740);
+        sidebar_toggle.emit_clicked();
     }
     for (width, height, name) in [
         (820, 640, "tablet"),
@@ -224,7 +403,9 @@ fn dashboard() -> Result<()> {
         pump(380);
         assert!(
             win.width() <= width && win.height() <= height,
-            "window could not shrink to {name}"
+            "window could not shrink to {name}, got {}x{}",
+            win.width(),
+            win.height()
         );
         let shell = win.child().unwrap().downcast::<gtk::Overlay>().unwrap();
         let scroll = shell
@@ -244,35 +425,8 @@ fn dashboard() -> Result<()> {
             a.list.width(),
             a.list.height()
         );
-        if let Ok(folder) = std::env::var("FLOW_SIZES") {
-            let status = std::process::Command::new("import")
-                .args([
-                    "-window",
-                    "root",
-                    "-crop",
-                    &format!("{width}x{height}+0+0"),
-                    "+repage",
-                    &format!("{folder}/{name}.png"),
-                ])
-                .status()?;
-            assert!(status.success());
-        }
+        capture(name, width, height);
     }
-    let capture = |name: &str, width: i32, height: i32| {
-        if let Ok(folder) = std::env::var("FLOW_SIZES") {
-            let _ = std::process::Command::new("import")
-                .args([
-                    "-window",
-                    "root",
-                    "-crop",
-                    &format!("{width}x{height}+0+0"),
-                    "+repage",
-                    &format!("{folder}/{name}.png"),
-                ])
-                .status()
-                .unwrap();
-        }
-    };
     let menu = a
         .rows
         .borrow()
@@ -459,12 +613,13 @@ fn dashboard() -> Result<()> {
     }
     win.set_default_size(365, 525);
     pump(200);
+    assert!(win.width() <= 365);
     for kind in ["details", "preferences", "create", "add"] {
         match kind {
             "details" => a.details(jobs(&s)[0].clone()),
             "preferences" => a.preferences(),
             "create" => a.creator(),
-            _ => a.add_dialog(String::new()),
+            _ => add_button.emit_clicked(),
         }
         pump(200);
         let popup = gtk::Window::list_toplevels()
@@ -543,10 +698,10 @@ fn dashboard() -> Result<()> {
     };
     a.query.set_text("no matches");
     a.refresh(false);
-    assert!(a.empty.is_visible());
+    assert!(a.empty.widget.is_visible());
     a.lookup(bare.clone(), false)?;
     a.lookup(format!("{:040x}", 42), true)?;
-    assert!(!a.empty.is_visible());
+    assert!(!a.empty.widget.is_visible());
     assert_eq!(a.notes[2].label(), "0 queued  ·  2 pending");
     assert!(a.footer.label().ends_with("2 of 8 transfers"));
     dismiss();
@@ -567,7 +722,7 @@ fn dashboard() -> Result<()> {
     assert_eq!(action().label().as_deref(), Some("Retry"));
     dismiss();
     assert!(a.pending.borrow().is_empty());
-    assert!(a.empty.is_visible());
+    assert!(a.empty.widget.is_visible());
     assert_eq!(a.notes[2].label(), "0 queued  ·  6 total");
     assert!(a.footer.label().ends_with("0 of 6 transfers"));
     a.query.set_text("");
@@ -607,7 +762,10 @@ fn dashboard() -> Result<()> {
     a.paste_transfer();
     for _ in 0..80 {
         pump(100);
-        if fs::read(&output).is_ok_and(|bytes| bytes == b"Metadata discovery") {
+        // A loopback download can finish before GTK handles the queue update.
+        if a.cfg.borrow().queue.is_empty()
+            && fs::read(&output).is_ok_and(|bytes| bytes == b"Metadata discovery")
+        {
             break;
         }
     }
@@ -898,7 +1056,7 @@ fn transfer_list_benchmark() -> Result<()> {
         .application_id("io.flowtorrent.Benchmark")
         .build();
     app.register(gio::Cancellable::NONE)?;
-    load_style();
+    appearance::install();
     let win = gtk::ApplicationWindow::builder()
         .application(&app)
         .default_width(1140)
@@ -936,7 +1094,7 @@ fn transfer_list_benchmark() -> Result<()> {
     }
     eprintln!("after 15 more frames: {:?}", start.elapsed());
     assert!(a.rows.borrow().values().all(|r| r.base.is_mapped()));
-    assert!(!transfers::brief(win.width()));
+    assert!(!transfers::brief(a.content_width.get()));
 
     // Change every mapped subtitle without changing any transfer state.
     let keys = a.cfg.borrow().queue.clone();

@@ -1,98 +1,124 @@
-window, .root { background:#101123; color:#f3f2ff; font-family:Inter, Cantarell, sans-serif; font-size:14px; }
-headerbar { background:#14152a; color:#eee; border-bottom:1px solid #292a47; box-shadow:none; padding:4px 14px; }
-.brand {font-size:23px;font-weight:900;letter-spacing:-1px;}
-.title { font-size:18px;font-weight:700; }
-.card {background:#1b1d36;border:1px solid #303252;border-radius:16px;padding:17px 18px;}
-.metric {font-size:30px;font-weight:700;letter-spacing:-1px;font-feature-settings:"tnum";}
-.dim { color:#a9afce; font-size:13px; }
-.mint {color:#6be8c6;}
-.coral {color:#ff998b;}
-.danger {color:#ff9189;}
-button, entry, searchentry, dropdown button {border:none; box-shadow:none; background:#292c4a; color:#ebebef; border-radius:10px; padding:6px 12px; min-height:24px; }
-button {font-weight:550;}
-button:hover {background:#383b62;}
-button:disabled {opacity:.55;}
-button.accent {background:#b9a6ff;color:#191535;font-weight:700;padding:6px 19px;border-radius:18px;}
-button.accent:hover {background:#d5caff;}
-button.tab {background:transparent;color:#aeb3d1;border-radius:20px;}
-button.tab:hover {background:#282b48;}
-button.tab:checked {background:#39335f;color:#dacfff;}
-button.flat {background:transparent;padding:5px 8px;}
-button.flat:hover {background:#393855;}
-.row {padding:13px 15px;border-bottom:1px solid #2b2d49;}
-.row:hover {background:#232744;}
-.row.selected {background:#2e3053; box-shadow:inset 3px 0 #b9a6ff;}
-.table {background:#191b32;border:1px solid #303252;border-radius:14px;}
-.badge {background:#243f43; border-radius:12px; color:#6be8c6;padding:10px;}
-.paused {background:#30334e;color:#b1b2bc;}
-progressbar trough {background:#363855;min-height:6px;border-radius:4px;border:none;}
-progressbar progress {background:#6be8c6;min-height:6px;border:none;border-radius:4px;}
-progressbar.idle progress {background:#91949e;}
-separator {background:#343555;min-height:1px;}
-checkbutton {padding:4px;}
-check:checked {background:#b9a6ff;color:#111;}
-entry:focus-within,searchentry:focus-within {box-shadow:inset 0 0 0 1px #b9a6ff;}
-window.csd {outline:none;box-shadow:none;border:none;}
-windowcontrols button { min-width:20px; padding:3px; background:transparent; }
-windowcontrols button:hover {background:#35363b;}
-selection {background:#574785;color:#fff;}
+/* Horizon Day and Dusk. Colors are supplied by appearance.rs. */
+window.flow, .flow headerbar, .flow .titlebar {
+    background: @page;
+    color: @text;
+}
+.flow headerbar, .flow .titlebar {
+    border: none;
+    box-shadow: none;
+}
+.flow headerbar windowcontrols > button,
+.flow headerbar windowcontrols > button > image {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+}
+.flow headerbar windowcontrols > button > image {
+    -gtk-icon-size: 12px;
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0;
+    margin: 0;
+    border-radius: 6px;
+}
+.flow headerbar windowcontrols > button:hover > image { background: alpha(@text, .14); }
+.flow headerbar windowcontrols > button.close:hover > image { background: #cf4841; color: white; }
+.flow .transfer-sidebar { background: @sidebar; }
+.flow .card, .flow .table, .flow .filebox, .flow .form-group {
+    background: @surface;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, .06);
+}
+.flow .dim, .flow .hint, .flow .tab image { color: @secondary; }
+.flow .tab:checked image, .flow .lookup spinner, .flow .settings entry image { color: @focus; }
+.flow .empty-state > image { background: alpha(@tint, .13); color: @focus; }
+.flow .toast { background: @text; color: @page; }
 
-.badge.seed {background:#49323f;color:#ff998b;}
-progressbar.seed progress {background:#ff998b;}
-progressbar progress, progressbar trough { min-width: 0; margin:0; padding:0; }
-.compact .card {padding:10px 12px;border-radius:12px;}
-.compact .metric {font-size:21px;}
-.compact .row {padding:11px;}
-.tiny .metric {font-size:17px;}
-.tiny .card {padding:7px;}
-.tiny .dim {font-size:11px;}
-.tiny button {padding:4px;}
-notebook, notebook > stack, notebook > header, spinbutton, spinbutton text, popover contents, popover listview, dropdown popover {background:#1b1d36;color:#f3f2ff;border-color:#393c60;}
-notebook tab {color:#b4b8d5;}
-notebook tab:checked {color:#d8cbff;box-shadow:inset 0 -2px #b9a6ff;}
-spinbutton button {background:#333657;color:#eee;}
-spinbutton button:disabled {background:#252947;color:#9da1be;}
-spinbutton, spinbutton > text, spinbutton.horizontal {background-image:none;background-color:#292c4a;color:#eee;border:none;box-shadow:none;border-radius:8px;}
-.shallow .card {padding:6px 12px;}
-button, .row, .badge, entry, searchentry, .card, check, progressbar progress {transition: background-color 140ms ease-out, color 140ms ease-out, box-shadow 140ms ease-out, opacity 140ms ease-out;}
-button:active {background:#494876;}
-button:focus-visible {outline:2px solid #b9a6ff;outline-offset:-2px;}
-button.menuitem,.more button {background:transparent;padding:6px 9px;border-radius:8px;}
-button.menuitem:hover,.more button:hover,.more button:checked {background:#313456;}
-button.menuitem.danger {color:#ff998b;}
-popover contents {background:#20223d;border:1px solid #414364;padding:6px;border-radius:14px;box-shadow:none;}
-.toast {background:#ded6ff;color:#211d39;font-weight:bold;padding:10px 18px;border-radius:18px;}
-.segments {background:#1b1d36;padding:4px;border-radius:12px;}
-.segments button {background:transparent;color:#a9afce;border-radius:9px;padding:5px 9px;}
-.segments button:checked {background:#403961;color:#eee8ff;}
-.segments button:hover {color:white;}
-.page {padding:12px 4px;}
-textview.peers, textview.peers > text {background:transparent;color:inherit;}
-.filebox listview, .filebox listview > row {background:transparent;color:inherit;}
-.filebox {background:#191b32;border-radius:12px;padding:10px;}
-progressbar.summary progress {background:#b9a6ff;}
-progressbar.summary trough, progressbar.summary progress {min-height:5px;}
-check {background:#292c4a;border:1px solid #545878;box-shadow:none;border-radius:5px;}
-check:checked {border-color:#b9a6ff;background:#b9a6ff;}
-.lookup {background:#232440;padding:16px;border-bottom:1px solid #383959;}
-.lookup spinner {color:#b9a6ff;}
-.lookup button {padding:5px 9px;}
-.settings .page { padding:8px 0; }
-.settings .help {font-size:13px;line-height:1.35;}
-.settings .editor {min-height:38px;border-radius:10px;font-feature-settings:"tnum";}
-.settings entry.editor {padding:0 12px;}
-.settings dropdown.editor > button {padding:0 12px;min-height:38px; }
-.settings spinbutton.editor button {padding:0;min-width:36px;min-height:38px;border-radius:0;background:#333658;}
-.settings spinbutton.editor button:last-child {border-radius:0 10px 10px 0;}
-.settings spinbutton.editor button:hover {background:#494974;}
-.settings .setting-toggle {min-height:30px;}
-.settings switch {background:#343854;border:none;border-radius:20px;min-height:24px;min-width:44px;}
-.settings switch:checked {background:#b9a6ff;}
-.settings switch slider {background:#e5e7ff;min-width:18px;min-height:18px;margin:3px;border-radius:18px;box-shadow:none;border:none;}
-.settings switch:checked slider {background:#24213f;}
-.settings switch image {color:transparent;}
-.settings button.accent {border-radius:10px;}
-.segments.slim button {padding:4px 2px;font-size:12px;min-width:0;}
-.settings entry image {color:#b9a6ff;opacity:1;}
-.settings .editor:disabled {opacity:.78;}
-.settings .editor:disabled label {color:#b5bbd9;}
+/* Controls */
+.flow button, .flow entry, .flow searchentry, .flow spinbutton, .flow dropdown > button {
+    background: alpha(@text, .075);
+    color: @text;
+    border: none;
+    text-shadow: none;
+    box-shadow: none;
+    -gtk-icon-shadow: none;
+}
+.flow button.flat, .flow button.menuitem, .flow .more > button,
+.flow headerbar menubutton > button, .flow .segments button {
+    background: transparent;
+}
+.flow button:hover, .flow dropdown > button:hover, .flow .more > button:hover,
+.flow headerbar menubutton > button:hover, .flow .segments button:hover {
+    background: alpha(@text, .11);
+}
+.flow button:active, .flow .more > button:checked, .flow headerbar menubutton > button:checked {
+    background: alpha(@text, .16);
+}
+.flow button.tab:checked, .flow button.menuitem:hover { background: alpha(@focus, .14); }
+.flow button.accent {
+    background: @tint;
+    color: #241a16;
+}
+.flow button.accent:hover { background: shade(@tint, 1.08); }
+.flow button.accent:active { background: shade(@tint, .92); }
+.flow button:disabled, .flow .editor:disabled { opacity: .55; }
+.flow button:focus-visible, .flow entry:focus-within, .flow spinbutton:focus-within,
+.flow searchentry:focus-within {
+    outline: 2px solid @focus;
+    outline-offset: -2px;
+}
+.flow button.accent:focus-visible { outline-offset: 2px; }
+.flow selection { background: alpha(@focus, .27); color: @text; }
+.flow searchentry placeholder, .flow entry placeholder { color: @secondary; opacity: 1; }
+.flow popover > contents {
+    background: @surface;
+    color: @text;
+    box-shadow: 0 5px 14px -3px rgba(0,0,0,.18), 0 0 0 1px alpha(@text, .1);
+}
+.flow popover listview, .flow popover listview row { background: transparent; color: @text; }
+.flow popover listview row:hover, .flow popover listview row:selected { background: alpha(@focus, .14); }
+.flow separator { background: @outline; }
+
+/* Transfer states and graphs share their foreground colors. */
+.flow .row, .flow .lookup { border-bottom: 1px solid @outline; }
+.flow .row:hover, .flow .lookup { background: alpha(@text, .045); }
+.flow .row.selected { outline: none; background: alpha(@focus, .13); box-shadow: inset 3px 0 @focus; }
+.flow .row.selected:hover { background: alpha(@focus, .19); }
+.flow .download { color: @download; }
+.flow .seed { color: @upload; }
+.flow .badge.download { background: alpha(@download, .13); }
+.flow .badge.seed { background: alpha(@upload, .13); }
+.flow .badge.paused { background: alpha(@secondary, .12); color: @secondary; }
+.flow .badge.danger { background: alpha(@error, .13); }
+.flow .danger { color: @error; }
+.flow progressbar trough, .flow progressbar trough progress { border: none; box-shadow: none; }
+.flow progressbar trough { background: alpha(@text, .13); }
+.flow progressbar trough progress { background: @download; }
+.flow progressbar.seed trough progress { background: @upload; }
+.flow progressbar.idle trough progress { background: @secondary; }
+.flow .summary progressbar trough progress { background: @focus; }
+
+/* Dialogs */
+.flow .segments { background: alpha(@text, .07); }
+.flow .segments button:checked { background: alpha(@focus, .14); color: @text; box-shadow: 0 1px 3px rgba(0,0,0,.10); }
+.flow textview.peers, .flow textview.peers > text, .flow .filebox listview,
+.flow .filebox listview > row { background: transparent; color: inherit; }
+.flow check { background: transparent; border: 1px solid @secondary; box-shadow: none; border-radius: 5px; }
+.flow check:checked, .flow check:indeterminate {
+    background: @focus;
+    color: @page;
+    border-color: @focus;
+}
+.flow switch { background: alpha(@text, .25); border: none; border-radius: 99px; }
+.flow switch:checked { background: @focus; }
+.flow switch image { color: transparent; }
+.flow switch slider {
+    background: #fff;
+    min-width: 18px;
+    min-height: 18px;
+    margin: 3px;
+    border: none;
+    border-radius: 99px;
+    box-shadow: 0 1px 3px rgba(0,0,0,.24);
+}
+.flow switch:checked slider { background: @page; }
+.flow spinbutton text { background: transparent; color: @text; }

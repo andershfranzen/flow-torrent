@@ -53,7 +53,7 @@ impl App {
         title.set_tooltip_text(Some(&key));
         heading.append(&title);
         body.append(&heading);
-        let status = label("Finding peers…", "mint");
+        let status = label("Finding peers…", "download");
         status.set_wrap(true);
         body.append(&status);
         let note = label("", "dim");
@@ -62,18 +62,17 @@ impl App {
         body.append(&note);
         let actions = panel(false, 6);
         actions.set_valign(gtk::Align::Center);
-        if self.win.width() < 435 {
+        if self.content_width.get() < 435 {
             actions.set_orientation(Vertical)
         }
         block.append(&actions);
-        block.set_orientation(if self.win.width() < 660 {
+        block.set_orientation(if self.content_width.get() < 660 {
             Vertical
         } else {
             Horizontal
         });
         self.lookups.prepend(&block);
         self.update_lookup_summary(self.cfg.borrow().queue.len());
-        fade(&block);
         let started = std::time::Instant::now();
         let session = self.session.for_task();
         let progress = session.get_dht().map(|d| d.watch_lookup(hash));
@@ -267,7 +266,7 @@ impl App {
                             close(true);
                         }
                         Err(e) => {
-                            status.remove_css_class("mint");
+                            status.remove_css_class("download");
                             status.add_css_class("danger");
                             status.set_label("Couldn’t add transfer");
                             note.set_label(&format!("{e:#}"));
@@ -282,7 +281,7 @@ impl App {
                     }
                 }
                 Err(e) => {
-                    status.remove_css_class("mint");
+                    status.remove_css_class("download");
                     status.add_css_class("danger");
                     status.set_label("Couldn’t retrieve the file list");
                     primary.set_visible(true);

@@ -11,6 +11,7 @@ fn dialog(a: &App, title: &str, width: i32) -> (Window, Panel) {
         .title(title)
         .default_width(width.min(a.win.width().max(280)))
         .build();
+    w.add_css_class("flow");
     let p = panel(true, 12);
     pad(&p, 20);
     let view = gtk::ScrolledWindow::builder()
@@ -47,6 +48,11 @@ fn dialog(a: &App, title: &str, width: i32) -> (Window, Panel) {
                     line.set_spacing(if compact { 5 } else { 8 });
                     line.set_orientation(if compact { Vertical } else { Horizontal });
                 }
+                if let Some(group) = child.downcast_ref::<Panel>()
+                    && group.has_css_class("form-group")
+                {
+                    adapt(group, compact, slim);
+                }
                 if let Some(l) = child.downcast_ref::<Label>() {
                     l.set_wrap(true);
                 }
@@ -79,7 +85,7 @@ fn dialog(a: &App, title: &str, width: i32) -> (Window, Panel) {
     head.set_title_widget(Some(&label(title, "heading")));
     head.set_decoration_layout(Some(":close"));
     w.set_titlebar(Some(&head));
-    p.connect_map(fade);
+    p.add_css_class("dialog-content");
     let keys = gtk::EventControllerKey::new();
     let weak = w.downgrade();
     keys.connect_key_pressed(move |_, k, _, _| {
@@ -98,6 +104,12 @@ fn dialog(a: &App, title: &str, width: i32) -> (Window, Panel) {
         glib::Propagation::Proceed
     });
     (w, p)
+}
+fn form_group(page: &Panel) -> Panel {
+    let group = panel(true, 8);
+    group.add_css_class("form-group");
+    page.append(&group);
+    group
 }
 fn input(p: &Panel, title: &str, text: &str) -> Entry {
     if !title.is_empty() {
@@ -147,6 +159,7 @@ fn browse(w: &Window, p: &Panel, e: &Entry, folder: bool) {
 fn action(w: &Window, p: &Panel, text: &str, f: impl Fn(&Window, &Button) + 'static) -> Button {
     let b = Button::with_label(text);
     b.add_css_class("accent");
+    b.add_css_class("suggested-action");
     let w = w.downgrade();
     b.connect_clicked(move |b| {
         if let Some(w) = w.upgrade() {
@@ -417,11 +430,23 @@ impl App {
             filter.add_pattern("*.torrent");
             filter.set_name(Some("BitTorrent files"));
             let d = gtk::FileDialog::new();
+            d.set_title("Open torrent file");
             d.set_default_filter(Some(&filter));
-            if let Ok(f) = d.open_future(Some(&a.win)).await
-                && let Some(path) = f.path()
-            {
-                a.add_dialog(path.display().to_string())
+            match d.open_future(Some(&a.win)).await {
+                Ok(file) => match file.path() {
+                    Some(path) => a.add_dialog(path.display().to_string()),
+                    None => error(&a.win, "Choose a torrent file saved on this computer."),
+                },
+                Err(e)
+                    if e.matches(gtk::DialogError::Dismissed)
+                        || e.matches(gtk::DialogError::Cancelled)
+                        || e.matches(gio::IOErrorEnum::Cancelled) => {}
+                Err(e) => error(
+                    &a.win,
+                    format!(
+                        "Could not open the file chooser.\n{e}\n\nYou can drag a torrent file into Flow or paste its path using Ctrl+N."
+                    ),
+                ),
             }
         });
     }
@@ -644,21 +669,23 @@ impl App {
         let stack = pages(&p, &["Overview", "Files", "Peers", "Trackers"]);
         let page = |name: &str| components::page(&stack, name);
         let info = page("Overview");
+        let metadata = form_group(&info);
         let key = h.info_hash().as_string();
         for (name, value) in [
             ("Info hash", key.clone()),
             ("Location", h.output_folder().display().to_string()),
         ] {
-            info.append(&label(name, "dim"));
+            metadata.append(&label(name, "dim"));
             let l = label(&value, "");
             l.set_selectable(true);
             l.set_wrap(true);
             l.set_wrap_mode(gtk::pango::WrapMode::Char);
-            info.append(&l)
+            metadata.append(&l)
         }
         let status = label("", "");
         status.set_wrap(true);
-        info.append(&status);
+        metadata.append(&gtk::Separator::new(Horizontal));
+        metadata.append(&status);
         let tag = input(
             &info,
             "Category or tags",
@@ -721,8 +748,9 @@ impl App {
                 let activity = st.error.unwrap_or_else(|| st.live.map(|live| {
                         let peers = &live.snapshot.peer_stats;
                         format!(
-                            "{} received this session  ·  {} connected  ·  {} connecting  ·  {} seeders",
-                            size(live.snapshot.fetched_bytes), peers.live, peers.connecting, peers.live_seeders
+                            "{} received this session  ·  {} connected  ·  {} connecting  ·  {} {}",
+                            size(live.snapshot.fetched_bytes), peers.live, peers.connecting, peers.live_seeders,
+                            if peers.live_seeders == 1 { "seeder" } else { "seeders" }
                         )
                     }).unwrap_or_default());
                 let summary = format!(
@@ -851,55 +879,57 @@ impl App {
         let schedule = page(&stack, "Schedule");
         let form = Form::new(&w);
         let cfg = self.cfg.borrow();
+        let folders = form_group(&transfers);
         let folder = form.directory(
-            &transfers,
+            &folders,
             "Download folder",
             &cfg.folder.display().to_string(),
         );
-        let watch = form.directory(&transfers, "Watch folder", &cfg.watch);
+        let watch = form.directory(&folders, "Watch folder", &cfg.watch);
         note(
             &transfers,
             "New torrent files in the watch folder are added automatically. Clear the path to turn this off.",
         );
-        transfers.append(&gtk::Separator::new(Horizontal));
-        let slots = form.number(&transfers, "Concurrent downloads", cfg.slots as u32, 10000);
-        let down = form.number(&transfers, "Download limit (KiB/s)", cfg.down, 4000000);
-        let up = form.number(&transfers, "Upload limit (KiB/s)", cfg.up, 4000000);
+        let limits = form_group(&transfers);
+        let slots = form.number(&limits, "Concurrent downloads", cfg.slots as u32, 10000);
+        let down = form.number(&limits, "Download limit (KiB/s)", cfg.down, 4000000);
+        let up = form.number(&limits, "Upload limit (KiB/s)", cfg.up, 4000000);
         note(
             &transfers,
             "0 means unlimited. The minimum nonzero speed is 16 KiB/s.",
         );
 
+        let connection = form_group(&network);
         let devices = interfaces(&cfg.interface);
         let index = devices
             .iter()
             .position(|name| name == &cfg.interface)
             .unwrap_or_default();
-        let interface = form.choice(&network, "Network interface", &devices, index as u32);
-        let port = form.number(&network, "Incoming port", cfg.port.into(), 65535);
-        let peers = form.number(&network, "Peer limit", cfg.peers as u32, 100000);
+        let interface = form.choice(&connection, "Network interface", &devices, index as u32);
+        let port = form.number(&connection, "Incoming port", cfg.port.into(), 65535);
+        let peers = form.number(&connection, "Peer limit", cfg.peers as u32, 100000);
         peers.set_range(1., 100000.);
-        network.append(&gtk::Separator::new(Horizontal));
+        let protocols = form_group(&network);
         let dht = form.switch(
-            &network,
+            &protocols,
             "Find peers via DHT",
             "Discover peers without a tracker.",
             cfg.dht,
         );
         let lan = form.switch(
-            &network,
+            &protocols,
             "Local peer discovery",
             "Discover other clients on your local network.",
             cfg.lan,
         );
         let upnp = form.switch(
-            &network,
+            &protocols,
             "UPnP port forwarding",
             "Ask your router to forward the incoming port.",
             cfg.upnp,
         );
         let utp = form.switch(
-            &network,
+            &protocols,
             "Allow µTP connections",
             "Try µTP if TCP fails or takes over a second to connect.",
             cfg.utp,
@@ -909,18 +939,20 @@ impl App {
             "Port 0 selects a port automatically. Network changes apply after restarting Flow.",
         );
 
+        let timing = form_group(&schedule);
         let enabled = form.switch(
-            &schedule,
+            &timing,
             "Use alternate speeds daily",
             "Limit transfers during a daily time range.",
             cfg.scheduled,
         );
-        schedule.append(&gtk::Separator::new(Horizontal));
+        timing.append(&gtk::Separator::new(Horizontal));
         let hours = (0..24).map(|h| format!("{h:02}:00")).collect::<Vec<_>>();
-        let start = form.choice(&schedule, "Start time", &hours, cfg.start.min(23).into());
-        let end = form.choice(&schedule, "End time", &hours, cfg.end.min(23).into());
-        let alt_down = form.number(&schedule, "Download limit (KiB/s)", cfg.alt_down, 4000000);
-        let alt_up = form.number(&schedule, "Upload limit (KiB/s)", cfg.alt_up, 4000000);
+        let start = form.choice(&timing, "Start time", &hours, cfg.start.min(23).into());
+        let end = form.choice(&timing, "End time", &hours, cfg.end.min(23).into());
+        let alternate = form_group(&schedule);
+        let alt_down = form.number(&alternate, "Download limit (KiB/s)", cfg.alt_down, 4000000);
+        let alt_up = form.number(&alternate, "Upload limit (KiB/s)", cfg.alt_up, 4000000);
         for control in [
             start.upcast_ref::<gtk::Widget>(),
             end.upcast_ref(),

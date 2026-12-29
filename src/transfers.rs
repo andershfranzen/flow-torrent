@@ -37,7 +37,7 @@ impl Row {
         self.progress.set_width_request(if compact {
             -1
         } else {
-            (width * 28 / 100).clamp(170, 500)
+            (width * 26 / 100).clamp(166, 500)
         });
         self.progress.set_hexpand(compact);
         self.stats.set_spacing(if compact { 9 } else { 15 });
@@ -57,6 +57,17 @@ impl Row {
     fn new(a: &Ui, h: &Job) -> Self {
         let base = panel(false, 15);
         base.add_css_class("row");
+        base.set_accessible_role(gtk::AccessibleRole::ListItem);
+        base.set_focusable(true);
+        let app = Rc::downgrade(a);
+        let id = h.id();
+        base.connect_has_focus_notify(move |row| {
+            if row.has_focus()
+                && let Some(app) = app.upgrade()
+            {
+                app.select(id);
+            }
+        });
         let badge = StatusIcon::new();
         let identity = panel(false, 12);
         flex(&identity);
@@ -106,9 +117,12 @@ impl Row {
         let click = gtk::GestureClick::new();
         let app = Rc::downgrade(a);
         let job = h.clone();
-        click.connect_released(move |_, n, _, _| {
+        click.connect_released(move |gesture, n, _, _| {
             let Some(app) = app.upgrade() else { return };
-            app.select(job.id());
+            // Enter and Space belong to the clicked row, even after filtering.
+            if let Some(row) = gesture.widget() {
+                row.grab_focus();
+            }
             if n == 2 {
                 app.details(job.clone())
             }
@@ -132,7 +146,6 @@ impl Row {
         right_click.connect_released(move |_, _, _, _| target.popup());
         base.add_controller(right_click);
         actions.append(&menu);
-        base.connect_map(fade);
         let row = Self {
             identity,
             stats,
@@ -157,7 +170,7 @@ impl Row {
             toggle_label,
             badge,
         };
-        row.adapt(a.win.width());
+        row.adapt(a.content_width.get());
         row
     }
 
@@ -249,7 +262,7 @@ impl Row {
 }
 
 pub(super) fn brief(width: i32) -> bool {
-    width < 520 || (760..930).contains(&width)
+    width < 520 || (760..870).contains(&width)
 }
 
 // Keep raw display values so unchanged transfers skip formatting and GTK updates.
@@ -290,7 +303,7 @@ impl RowState {
         if tag.is_empty() {
             format!("{progress}    ·    {peers} {unit}")
         } else {
-            format!("{progress}    ·    {peers} {unit}    {tag}")
+            format!("{progress}    ·    {peers} {unit}  ·  {tag}")
         }
     }
 }
@@ -422,12 +435,17 @@ impl App {
             .map(|(i, key)| (key.as_str(), i))
             .collect();
         let query = self.query.text().to_lowercase();
-        let brief = brief(self.win.width());
+        let brief = brief(self.content_width.get());
         let all = jobs(&self.session);
         let count = all.len();
         let mut rows = self.rows.borrow_mut();
+        if rows.len() != count {
+            self.list_transition.begin();
+        }
         let mut order = Vec::with_capacity(count);
         let mut totals = Totals::default();
+        let mut counts = [0usize; FILTERS.len()];
+        let filter = self.filter.selected() as usize;
         for h in &all {
             let create_row = || {
                 let r = Row::new(self, h);
@@ -457,13 +475,11 @@ impl App {
             }
             let state = totals.record(h, st, queued, brief);
             let tag = cfg.tags.get(&row.key).map_or("", String::as_str);
-            let show = match self.filter.get() {
-                1 => live,
-                2 => state.paused,
-                3 => state.finished,
-                4 => queued.is_some(),
-                _ => true,
-            } && row.matches(tag, &query);
+            let matches = [true, live, state.paused, state.finished, queued.is_some()];
+            for (counter, matched) in counts.iter_mut().zip(matches) {
+                *counter += usize::from(matched);
+            }
+            let show = matches[filter] && row.matches(tag, &query);
             if show != row.visible {
                 row.visible = show;
                 row.base.set_visible(show);
@@ -496,6 +512,9 @@ impl App {
         drop(rows);
         if tick {
             self.nodes.set(responsive_nodes(&self.session));
+        }
+        for (label, count) in self.filter_counts.iter().zip(counts) {
+            label.set_label(&count.to_string());
         }
         self.update_summary(&totals, count, visible, cfg.queue.len());
         if !cfg.queue.is_empty()
@@ -539,7 +558,7 @@ impl App {
             ..
         } = *totals;
         self.list.set_visible(visible > 0);
-        self.metrics[2].set_label(&format!("{active} active"));
+        self.metrics[2].set_label(&format!("{active} running"));
         self.metrics[3].set_label(&size(done));
         self.notes[0].set_label(&format!("{downloading} downloading"));
         self.notes[1].set_label(&format!("{seed} seeding"));
@@ -561,7 +580,8 @@ impl App {
             peers,
         } = self.transfer_counts.get();
         let pending = self.pending.borrow().len();
-        self.empty.set_visible(visible == 0 && pending == 0);
+        self.empty.update(visible == 0 && pending == 0, count > 0);
+        self.bulk.set_sensitive(count > 0);
         self.notes[2].set_label(&if pending == 0 {
             format!("{queued} queued  ·  {count} total")
         } else {
@@ -575,13 +595,13 @@ impl App {
             .nodes
             .get()
             .map_or_else(|| "off".into(), |(good, total)| format!("{good}/{total}"));
-        let summary = if self.win.width() < 530 {
+        let summary = if self.content_width.get() < 530 {
             format!(
                 "●  {peers} {peer_label}   ·   Port {port}   ·   DHT {dht}   ·   {visible}/{count}"
             )
         } else {
             format!(
-                "●    {peers} connected {peer_label}       ·       Port {port}       ·       DHT {dht}       ·       {visible} of {count} {}",
+                "●    {peers} connected {peer_label}    ·    Port {port}    ·    DHT {dht}    ·    {visible} of {count} {}",
                 if count == 1 { "transfer" } else { "transfers" }
             )
         };

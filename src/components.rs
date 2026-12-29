@@ -14,8 +14,13 @@ fn ease<W: IsA<gtk::Widget>>(w: &W, ms: i64, f: impl Fn(&W, f64) + 'static) {
         f(w, 1.);
         return;
     }
+    f(w, 0.);
     let begin = std::cell::OnceCell::new();
     w.add_tick_callback(move |widget, clock| {
+        if !motion(widget) {
+            f(widget, 1.);
+            return glib::ControlFlow::Break;
+        }
         let now = clock.frame_time();
         let start = *begin.get_or_init(|| now);
         let t = ((now - start) as f64 / (ms * 1000) as f64).clamp(0., 1.);
@@ -27,9 +32,141 @@ fn ease<W: IsA<gtk::Widget>>(w: &W, ms: i64, f: impl Fn(&W, f64) + 'static) {
         }
     });
 }
-pub fn fade(w: &impl IsA<gtk::Widget>) {
-    ease(w, 170, |w, t| w.set_opacity(0.35 + 0.65 * t));
+
+pub fn slide(child: &impl IsA<gtk::Widget>) -> gtk::Revealer {
+    gtk::Revealer::builder()
+        .child(child)
+        .transition_type(gtk::RevealerTransitionType::SlideRight)
+        .transition_duration(0)
+        .build()
 }
+
+// Keep just the last painted viewport above the live, interactive list. This
+// also covers empty results without animating every row on a filter change.
+pub struct ListTransition {
+    viewport: gtk::ScrolledWindow,
+    previous: gtk::Picture,
+}
+
+impl ListTransition {
+    pub fn new(overlay: &gtk::Overlay, viewport: &gtk::ScrolledWindow) -> Self {
+        let previous = gtk::Picture::builder()
+            .can_target(false)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        overlay.add_overlay(&previous);
+        Self {
+            viewport: viewport.clone(),
+            previous,
+        }
+    }
+
+    pub fn finish(&self) {
+        self.previous.set_paintable(gdk::Paintable::NONE);
+    }
+
+    pub fn begin(&self) {
+        if !motion(&self.viewport) {
+            self.finish();
+            return;
+        }
+        let image = gtk::WidgetPaintable::new(Some(&self.viewport)).current_image();
+        self.previous.set_paintable(Some(&image));
+        ease(&self.previous, 150, move |layer, t| {
+            if layer.paintable().as_ref() != Some(&image) {
+                return;
+            }
+            layer.set_opacity(1. - t);
+            if t >= 1. {
+                layer.set_paintable(gdk::Paintable::NONE);
+            }
+        });
+    }
+}
+
+pub struct EmptyState {
+    pub widget: Panel,
+    pub action: Button,
+    icon: gtk::Image,
+    title: Label,
+    hint: Label,
+}
+
+impl EmptyState {
+    pub fn new() -> Self {
+        let widget = gtk::Box::builder()
+            .orientation(Vertical)
+            .spacing(8)
+            .css_classes(["empty-state"])
+            .vexpand(true)
+            .valign(gtk::Align::Center)
+            .halign(gtk::Align::Center)
+            .build();
+        let icon = gtk::Image::builder()
+            .pixel_size(40)
+            .halign(gtk::Align::Center)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        let title = gtk::Label::builder()
+            .accessible_role(gtk::AccessibleRole::Heading)
+            .css_classes(["title"])
+            .wrap(true)
+            .justify(gtk::Justification::Center)
+            .build();
+        let hint = gtk::Label::builder()
+            .css_classes(["hint"])
+            .wrap(true)
+            .justify(gtk::Justification::Center)
+            .build();
+        let action = Button::new();
+        action.set_halign(gtk::Align::Center);
+        widget.append(&icon);
+        widget.append(&title);
+        widget.append(&hint);
+        widget.append(&action);
+        Self {
+            widget,
+            action,
+            icon,
+            title,
+            hint,
+        }
+    }
+
+    pub fn adapt(&self, viewport_height: i32) {
+        self.icon.set_visible(viewport_height >= 255);
+        self.hint.set_visible(viewport_height >= 165);
+    }
+
+    pub fn update(&self, visible: bool, filtered: bool) {
+        self.widget.set_visible(visible);
+        if !visible {
+            return;
+        }
+        let (icon, title, hint, action) = if filtered {
+            (
+                "system-search-symbolic",
+                "No matching transfers",
+                "Try a different search or show all transfers.",
+                "Clear filters",
+            )
+        } else {
+            (
+                "folder-download-symbolic",
+                "No transfers yet",
+                "Drop a torrent file here or paste a magnet link with Ctrl+V.",
+                "Open torrent file",
+            )
+        };
+        if self.title.label() != title {
+            self.icon.set_icon_name(Some(icon));
+            self.title.set_label(title);
+            self.hint.set_label(hint);
+            self.action.set_label(action);
+        }
+    }
+}
+
 pub struct Meter {
     pub widget: gtk::ProgressBar,
     target: Rc<Cell<f64>>,
@@ -48,12 +185,12 @@ impl Meter {
             return;
         }
         let start = self.widget.fraction();
-        if prev < 0. || start >= end {
+        if prev < 0. || start == end {
             self.widget.set_fraction(end);
             return;
         }
         let latest = self.target.clone();
-        ease(&self.widget, 360, move |bar, t| {
+        ease(&self.widget, 240, move |bar, t| {
             if latest.get() == end {
                 bar.set_fraction(start + (end - start) * t)
             }
@@ -154,7 +291,7 @@ pub struct History {
 impl History {
     pub fn new(download: bool) -> Self {
         let widget = DrawingArea::new();
-        widget.set_content_height(44);
+        widget.add_css_class(if download { "download" } else { "seed" });
         flex(&widget);
         let samples = Rc::new(RefCell::new(HistorySamples::default()));
         let values = samples.clone();
@@ -165,8 +302,24 @@ impl History {
             let width = w as f64;
             let height = h as f64;
             let baseline = height - 4.;
+            let color = widget.color();
+            let (r, g, b) = (
+                color.red() as f64,
+                color.green() as f64,
+                color.blue() as f64,
+            );
+            if h >= 50 {
+                c.set_line_width(1.);
+                c.set_source_rgba(r, g, b, 0.13);
+                for i in 0..=2 {
+                    let y = (5. + (baseline - 5.) * i as f64 / 2.).floor() + 0.5;
+                    c.move_to(0., y);
+                    c.line_to(width, y);
+                }
+                let _ = c.stroke();
+            }
             if peak == 0 {
-                c.set_source_rgba(0.64, 0.68, 0.90, 0.26);
+                c.set_source_rgba(r, g, b, 0.42);
                 c.set_line_width(1.5);
                 c.set_dash(&[2., 4.], 0.);
                 c.move_to(0., baseline);
@@ -174,11 +327,6 @@ impl History {
                 let _ = c.stroke();
                 return;
             }
-            let (r, g, b) = if download {
-                (0.42, 0.91, 0.78)
-            } else {
-                (1., 0.60, 0.55)
-            };
             // Render one sample behind so the leading dot moves continuously
             // between measured values without predicting future throughput.
             let now = Instant::now();
@@ -219,10 +367,11 @@ impl History {
             c.line_to(0., height);
             c.close_path();
             let fill = LinearGradient::new(0., 0., 0., height);
-            fill.add_color_stop_rgba(0., r, g, b, 0.30);
+            fill.add_color_stop_rgba(0., r, g, b, 0.42);
             fill.add_color_stop_rgba(1., r, g, b, 0.01);
             let _ = c.set_source(&fill);
             let _ = c.fill();
+            c.set_source_rgb(r, g, b);
             c.arc(right, py, 3., 0., std::f64::consts::TAU);
             let _ = c.fill();
         });
@@ -414,8 +563,8 @@ fn transfer_popover(a: &Ui, h: &Job) -> gtk::Popover {
 
 pub fn pages(p: &Panel, titles: &[&str]) -> gtk::Stack {
     let stack = gtk::Stack::builder()
-        .transition_type(gtk::StackTransitionType::SlideLeftRight)
-        .transition_duration(190)
+        .transition_type(gtk::StackTransitionType::Crossfade)
+        .transition_duration(160)
         .vexpand(true)
         .build();
     let tabs = panel(false, 3);
@@ -587,7 +736,6 @@ impl StatusIcon {
             },
         ]);
         self.widget.queue_draw();
-        fade(&self.widget)
     }
 }
 
