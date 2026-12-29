@@ -17,6 +17,8 @@ linux)
     pkg=flow-torrent
     mkdir -p pkg/DEBIAN
     make install DESTDIR="$PWD/pkg" PREFIX=/usr
+    # The target system maintains this cache for all installed applications.
+    rm -f pkg/usr/share/applications/mimeinfo.cache
     install -Dm644 LICENSE pkg/usr/share/doc/$pkg/copyright
     install -Dm644 vendor/librqbit/LICENSE pkg/usr/share/doc/$pkg/librqbit-LICENSE
     cat > pkg/DEBIAN/control <<CONTROL
@@ -24,7 +26,7 @@ Package: $pkg
 Version: $version-1
 Architecture: amd64
 Maintainer: Flow contributors <140062222+andershfranzen@users.noreply.github.com>
-Depends: libgtk-4-1 (>= 4.12), librsvg2-common, libssl3t64, libc6 (>= 2.39), libgcc-s1, adwaita-icon-theme
+Depends: libgtk-4-1 (>= 4.12), librsvg2-common, libssl3t64, ca-certificates, libc6 (>= 2.39), libgcc-s1, adwaita-icon-theme
 Description: Native GTK4 BitTorrent client
 CONTROL
     dpkg-deb --root-owner-group --build pkg "dist/flow-torrent_${version}-1_amd64.deb"
