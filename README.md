@@ -40,8 +40,8 @@ Download the package for your system from [GitHub Releases](https://github.com/a
 
 | System | Installation |
 | --- | --- |
-| Ubuntu 24.04 x64 | Run `sudo apt install ./flow-torrent_0.1.2-1_amd64.deb`. |
-| Arch Linux and Omarchy x64 | Run `sudo pacman -U ./flow-torrent-0.1.2-1-x86_64.pkg.tar.zst`. |
+| Ubuntu 24.04 x64 | Run `sudo apt install ./flow-torrent_0.1.3-1_amd64.deb`. |
+| Arch Linux and Omarchy x64 | Run `sudo pacman -U ./flow-torrent-0.1.3-1-x86_64.pkg.tar.zst`. |
 | macOS 26 on Apple Silicon | Extract the macOS ZIP and drag **Flow.app** to Applications. |
 | Windows x64 | Extract the Windows ZIP, keep its files together and run **Flow.exe**. |
 
