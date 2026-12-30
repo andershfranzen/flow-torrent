@@ -19,6 +19,26 @@ use crate::{
     type_aliases::{BF, FileInfos, PeerHandle},
 };
 
+// Flow modification: use the ordered file offsets to start each block or
+// piece at its containing file. Skip empty files but preserve padding and
+// original indices, which are also used by the storage backend.
+pub(crate) fn files_from_offset(
+    files: &[FileInfo],
+    offset: u64,
+) -> impl Iterator<Item = (usize, &FileInfo, u64)> {
+    let first = if files.first().is_some_and(|file| offset < file.len) {
+        0
+    } else {
+        files.partition_point(|f| f.offset_in_torrent.saturating_add(f.len) <= offset)
+    };
+    files
+        .iter()
+        .enumerate()
+        .skip(first)
+        .filter(|(_, file)| file.len != 0)
+        .map(move |(idx, file)| (idx, file, offset.saturating_sub(file.offset_in_torrent)))
+}
+
 pub fn update_hash_from_file<Sha1: ISha1>(
     file_id: usize,
     file_info: &FileInfo,
@@ -46,29 +66,6 @@ pub fn update_hash_from_file<Sha1: ISha1>(
         hash.update(&buf[..chunk]);
     }
     Ok(())
-}
-
-/// Yield the original storage index, file and local offset for each nonempty
-/// file from this byte onwards. Padding occupies space just like regular data.
-fn files_from_offset(
-    files: &[FileInfo],
-    offset: u64,
-) -> impl Iterator<Item = (usize, &FileInfo, u64)> {
-    // Metadata stores contiguous ranges in torrent order. Search exclusive ends
-    // so an exact boundary skips the preceding file and any empty files there.
-    let first = if files.first().is_some_and(|file| offset < file.len) {
-        0
-    } else {
-        files.partition_point(|file| file.offset_in_torrent + file.len <= offset)
-    };
-    files
-        .iter()
-        .enumerate()
-        .skip(first)
-        .filter_map(move |(idx, file)| {
-            let pos = offset.saturating_sub(file.offset_in_torrent);
-            (pos < file.len).then_some((idx, file, pos))
-        })
 }
 
 pub(crate) struct FileOps<'a> {
@@ -218,19 +215,19 @@ impl<'a> FileOps<'a> {
 
         let mut piece_remaining_bytes = piece_length as usize;
 
-        for (file_idx, fi, file_offset) in files_from_offset(self.file_infos, absolute_offset) {
-            let file_remaining_len = fi.len - file_offset;
+        for (file_idx, fi, offset) in files_from_offset(self.file_infos, absolute_offset) {
+            let file_remaining_len = fi.len - offset;
 
             let to_read_in_file: usize =
                 std::cmp::min(file_remaining_len, piece_remaining_bytes as u64).try_into()?;
             trace!(
                 "piece={}, file_idx={}, seeking to {}",
-                piece_index, file_idx, file_offset,
+                piece_index, file_idx, offset,
             );
             update_hash_from_file(
                 file_idx,
                 fi,
-                file_offset,
+                offset,
                 self.files,
                 &mut h,
                 &mut buf,
@@ -249,6 +246,10 @@ impl<'a> FileOps<'a> {
                 break;
             }
         }
+        anyhow::ensure!(
+            piece_remaining_bytes == 0,
+            "piece extends beyond torrent files"
+        );
 
         match self
             .torrent
@@ -260,8 +261,6 @@ impl<'a> FileOps<'a> {
                 Ok(true)
             }
             Some(false) => {
-                let piece_length = self.torrent.lengths().piece_length(piece_index);
-                let absolute_offset = self.torrent.lengths().piece_offset(piece_index);
                 warn!(
                     piece_length,
                     absolute_offset, "the piece={} hash does not match", piece_index
@@ -286,36 +285,34 @@ impl<'a> FileOps<'a> {
             anyhow::bail!("read_chunk(): not enough capacity in the provided buffer")
         }
         let absolute_offset = self.torrent.lengths().chunk_absolute_offset(chunk_info);
-        let mut buf = result_buf;
+        let mut buf = &mut result_buf[..chunk_info.size as usize];
 
-        for (file_idx, file_info, file_offset) in
-            files_from_offset(self.file_infos, absolute_offset)
-        {
-            let file_remaining_len = file_info.len - file_offset;
+        for (file_idx, file_info, offset) in files_from_offset(self.file_infos, absolute_offset) {
+            let file_remaining_len = file_info.len - offset;
             let to_read_in_file = std::cmp::min(file_remaining_len, buf.len() as u64).try_into()?;
 
             trace!(
                 "piece={}, handle={}, file_idx={}, seeking to {}. To read chunk: {:?}",
-                chunk_info.piece_index, who_sent, file_idx, file_offset, &chunk_info
+                chunk_info.piece_index, who_sent, file_idx, offset, &chunk_info
             );
             if file_info.attrs.padding {
                 buf[..to_read_in_file].fill(0);
             } else {
                 self.files
-                    .pread_exact(file_idx, file_offset, &mut buf[..to_read_in_file])
+                    .pread_exact(file_idx, offset, &mut buf[..to_read_in_file])
                     .with_context(|| {
-                        format!("error reading {file_idx} bytes, file_id: {to_read_in_file}")
+                        format!("error reading {to_read_in_file} bytes, file_id: {file_idx}")
                     })?;
             }
 
             buf = &mut buf[to_read_in_file..];
 
             if buf.is_empty() {
-                break;
+                return Ok(());
             }
         }
 
-        Ok(())
+        bail!("read extends beyond torrent files")
     }
 
     pub fn write_chunk(
@@ -327,11 +324,10 @@ impl<'a> FileOps<'a> {
         let absolute_offset = self.torrent.lengths().chunk_absolute_offset(chunk_info);
         let mut data = DoubleBufHelper::new(data.data().0, data.data().1);
 
-        for (file_idx, file_info, file_offset) in
-            files_from_offset(self.file_infos, absolute_offset)
+        for (file_idx, file_info, mut offset) in files_from_offset(self.file_infos, absolute_offset)
         {
-            let remaining_len = file_info.len - file_offset;
-            let to_write = std::cmp::min(data.len() as u64, remaining_len).try_into()?;
+            let remaining_len = file_info.len - offset;
+            let mut to_write: usize = std::cmp::min(data.len() as u64, remaining_len).try_into()?;
 
             trace!(
                 "piece={}, chunk={:?}, handle={}, begin={}, file={}, writing {} bytes at {}",
@@ -341,35 +337,76 @@ impl<'a> FileOps<'a> {
                 chunk_info.offset,
                 file_idx,
                 to_write,
-                file_offset
+                offset
             );
-            let slices = data.as_ioslices(to_write);
-            debug_assert_eq!(slices[0].len() + slices[1].len(), to_write);
-            if !file_info.attrs.padding {
-                let written = self
-                    .files
-                    .pwrite_all_vectored(file_idx, file_offset, slices)
-                    .with_context(|| {
-                        format!(
-                            "error writing to file {file_idx} (\"{:?}\")",
-                            file_info.relative_filename
-                        )
-                    })?;
-                debug_assert_eq!(written, to_write);
+            if file_info.attrs.padding {
+                data.advance(to_write);
+            } else {
+                // A positioned vectored write can complete only part of the block.
+                while to_write > 0 {
+                    let written = self
+                        .files
+                        .pwrite_all_vectored(file_idx, offset, data.as_ioslices(to_write))
+                        .with_context(|| {
+                            format!(
+                                "error writing to file {file_idx} (\"{:?}\")",
+                                file_info.relative_filename
+                            )
+                        })?;
+                    anyhow::ensure!(
+                        (1..=to_write).contains(&written),
+                        "invalid write length {written} for file {file_idx}"
+                    );
+                    data.advance(written);
+                    offset += written as u64;
+                    to_write -= written;
+                }
             }
-            data.advance(to_write);
             if data.is_empty() {
-                break;
+                return Ok(());
             }
         }
 
-        Ok(())
+        bail!("write extends beyond torrent files")
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FileInfo, files_from_offset};
+    use super::*;
+
+    #[test]
+    fn offset_lookup_preserves_indices_and_padding() {
+        let mut offset = 0;
+        let files = [0, 3, 0, 0, 2, 0, 5, 0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, len)| {
+                let mut file = FileInfo {
+                    relative_filename: Default::default(),
+                    offset_in_torrent: offset,
+                    piece_range: 0..1,
+                    len,
+                    attrs: Default::default(),
+                };
+                offset += len;
+                file.attrs.padding = i == 4;
+                file
+            })
+            .collect::<Vec<_>>();
+        let lookup = |offset| {
+            files_from_offset(&files, offset)
+                .map(|(i, f, pos)| (i, f.attrs.padding, pos))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lookup(0), [(1, false, 0), (4, true, 0), (6, false, 0)]);
+        assert_eq!(lookup(2), [(1, false, 2), (4, true, 0), (6, false, 0)]);
+        assert_eq!(lookup(3), [(4, true, 0), (6, false, 0)]);
+        assert_eq!(lookup(4), [(4, true, 1), (6, false, 0)]);
+        assert_eq!(lookup(5), [(6, false, 0)]);
+        assert_eq!(lookup(9), [(6, false, 4)]);
+        assert!(lookup(10).is_empty());
+    }
 
     fn file(offset_in_torrent: u64, len: u64) -> FileInfo {
         FileInfo {

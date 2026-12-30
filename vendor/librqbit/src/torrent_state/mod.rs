@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Weak;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -105,6 +105,48 @@ pub(crate) struct ManagedTorrentLocked {
     pub(crate) paused: bool,
     pub(crate) state: ManagedTorrentState,
     pub(crate) only_files: Option<Vec<usize>>,
+    pub(crate) extra_tracker: Option<ExtraTracker>,
+}
+
+// Flow: a local opt-in never changes the torrent file or exported magnet.
+pub(crate) struct ExtraTracker {
+    url: url::Url,
+    cancel: CancellationToken,
+    added: Arc<AtomicUsize>,
+}
+
+impl ExtraTracker {
+    fn start(&self, session: &Arc<Session>, live: &Arc<TorrentStateLive>) {
+        let Some(mut peers) = session.tracker_rx(
+            live.shared.info_hash,
+            HashSet::from([self.url.clone()]),
+            live.shared.options.force_tracker_interval,
+        ) else {
+            return;
+        };
+        let cancel = self.cancel.clone();
+        let added = self.added.clone();
+        let weak = Arc::downgrade(live);
+        live.spawn(
+            debug_span!(parent: live.shared.span.clone(), "extra_tracker"),
+            "extra_tracker",
+            async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        peer = peers.next() => {
+                            let (Some(peer), Some(live)) = (peer, weak.upgrade()) else { break };
+                            if live.add_peer_if_not_seen(peer)? {
+                                added.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            },
+        );
+    }
 }
 
 #[derive(Default)]
@@ -213,6 +255,54 @@ pub struct ManagedTorrent {
 }
 
 impl ManagedTorrent {
+    /// Flow: attach or detach an additional tracker for a resolved public torrent.
+    /// Paused torrents start the subscription only when they resume.
+    pub fn set_extra_tracker(&self, url: Option<url::Url>) -> anyhow::Result<()> {
+        let session = self.shared.session.upgrade().context("session closed")?;
+        if let Some(url) = &url {
+            if self.with_metadata(|m| m.info.info().private)? {
+                bail!("cannot add a public tracker to a private torrent");
+            }
+            if self.shared.trackers.contains(url) {
+                bail!("tracker is already in the torrent");
+            }
+            if !matches!(url.scheme(), "udp" | "http" | "https") || !url.has_host() {
+                bail!("unsupported tracker URL");
+            }
+            if !session.trackers_enabled() {
+                bail!("trackers are disabled for this session");
+            }
+        }
+        let mut g = self.locked.write();
+        if g.extra_tracker.as_ref().map(|t| &t.url) == url.as_ref() {
+            return Ok(());
+        }
+        if let Some(old) = g.extra_tracker.take() {
+            old.cancel.cancel();
+        }
+        if let Some(url) = url {
+            let tracker = ExtraTracker {
+                url,
+                cancel: CancellationToken::new(),
+                added: Default::default(),
+            };
+            if let ManagedTorrentState::Live(live) = &g.state {
+                tracker.start(&session, live);
+            }
+            g.extra_tracker = Some(tracker);
+        }
+        Ok(())
+    }
+
+    /// Number of previously unseen peer addresses queued by the extra tracker.
+    pub fn extra_tracker_peers(&self) -> Option<usize> {
+        self.locked
+            .read()
+            .extra_tracker
+            .as_ref()
+            .map(|t| t.added.load(Ordering::Relaxed))
+    }
+
     pub fn id(&self) -> TorrentId {
         self.shared.id
     }
@@ -425,6 +515,9 @@ impl ManagedTorrent {
                     spawn_fatal_errors_receiver(t, rx, token);
                     if let Some(peer_rx) = peer_rx {
                         spawn_peer_adder(&live, peer_rx);
+                    }
+                    if let Some(tracker) = &g.extra_tracker {
+                        tracker.start(&session, &live);
                     }
                     Ok(())
                 }

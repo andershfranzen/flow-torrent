@@ -50,7 +50,7 @@ use std::{
     num::NonZeroU32,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -487,6 +487,8 @@ impl TorrentStateLive {
             state: self.clone(),
             tx,
             counters,
+            request_epoch: AtomicU64::new(0),
+            pex_started: AtomicBool::new(false),
             cancel_token: self.cancellation_token.child_token(),
             client_name_and_version: self.shared.client_name_and_version().to_owned(),
         };
@@ -550,6 +552,8 @@ impl TorrentStateLive {
             state: state.clone(),
             tx,
             counters,
+            request_epoch: AtomicU64::new(0),
+            pex_started: AtomicBool::new(false),
             cancel_token: state.cancellation_token.child_token(),
             client_name_and_version: state.shared.client_name_and_version().to_owned(),
         };
@@ -853,14 +857,13 @@ impl TorrentStateLive {
         let locked = &mut **g;
         let pieces = locked.get_pieces_mut()?;
 
-        // if we have all the pieces of the file, reopen it read only
-        for (idx, file_info) in self
-            .metadata
-            .file_infos
-            .iter()
-            .enumerate()
-            .skip_while(|(_, fi)| !fi.piece_range.contains(&id.get()))
-            .take_while(|(_, fi)| fi.piece_range.contains(&id.get()))
+        // Flow: use the same file range as verification, including pieces
+        // spanning file boundaries and zero-length entries.
+        let start = self.metadata.lengths().piece_offset(id);
+        let end = start + u64::from(self.metadata.lengths().piece_length(id));
+        for (idx, file_info, _) in
+            crate::file_ops::files_from_offset(&self.metadata.file_infos, start)
+                .take_while(|(_, fi, _)| fi.offset_in_torrent < end)
         {
             let _remaining = pieces.update_file_have_on_piece_completed(id, idx, file_info);
         }
@@ -953,6 +956,7 @@ impl TorrentStateLive {
                 connected.extend(
                     live_peers
                         .difference(&peer_view_of_live_peers)
+                        .filter(|addr| shareable_peer(this_peer_addr, **addr))
                         .take(MAX_SENT_PEERS)
                         .copied(),
                 );
@@ -966,24 +970,6 @@ impl TorrentStateLive {
 
             trace!(connected_len = connected.len(), dropped_len = dropped.len());
 
-            let peer_ip_non_local = match this_peer_addr.ip() {
-                IpAddr::V4(a) => !a.is_loopback() && !a.is_private(),
-                IpAddr::V6(a) => !a.is_loopback() && !a.is_unique_local(),
-            };
-
-            let other_ip_is_local = |addr: &IpAddr| match addr {
-                IpAddr::V4(a) => a.is_loopback() || a.is_private(),
-                IpAddr::V6(a) => {
-                    a.is_loopback() || a.is_unicast_link_local() || a.is_unique_local()
-                }
-            };
-
-            let filter = |addr: &SocketAddr| !(peer_ip_non_local && other_ip_is_local(&addr.ip()));
-
-            // BEP 11 - Dont send closed if they are now in live
-            // it's assured by mutual exclusion of two  above sets  if in sent_peers_live, it cannot be in addrs_live_to_sent,
-            // and addrs_closed_to_sent are only filtered addresses from sent_peers_live
-
             if !connected.is_empty() || !dropped.is_empty() {
                 let pex_msg = extended::ut_pex::UtPex::from_addrs(
                     connected.iter().copied(),
@@ -996,7 +982,7 @@ impl TorrentStateLive {
                 for addr in &dropped {
                     peer_view_of_live_peers.remove(addr);
                 }
-                peer_view_of_live_peers.extend(connected.iter().filter(|a| filter(a)).copied());
+                peer_view_of_live_peers.extend(connected.iter().copied());
             }
         }
     }
@@ -1004,17 +990,47 @@ impl TorrentStateLive {
 
 const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
 
+// Flow: preserve the old ceiling for peers that don't explicitly advertise
+// more capacity. Only expand after measuring the current peer's block rate.
+const INITIAL_REQUEST_WINDOW: usize = 500;
+const SAMPLE_BLOCKS: u32 = 128;
+
 struct PeerFlowControl {
-    i_am_choked: bool,
     request_window: usize,
+    request_limit: usize,
+    last_sample: Option<Instant>,
 }
 
 impl PeerFlowControl {
     fn new(max_request_window: usize) -> Self {
+        let initial = max_request_window.min(INITIAL_REQUEST_WINDOW);
         Self {
-            i_am_choked: true,
-            request_window: max_request_window,
+            request_window: initial,
+            request_limit: initial,
+            last_sample: None,
         }
+    }
+
+    fn set_limit(&mut self, limit: usize) {
+        if self.request_limit != limit {
+            self.request_limit = limit;
+            self.request_window = limit.min(INITIAL_REQUEST_WINDOW);
+            self.last_sample = None;
+        }
+    }
+
+    fn sample(&mut self, now: Instant) {
+        if self.request_limit <= INITIAL_REQUEST_WINDOW {
+            return;
+        }
+        let Some(previous) = self.last_sample.replace(now) else {
+            return;
+        };
+        // Target a quarter-second of work, bounded by our cap and the peer's
+        // advertised reqq. A lower target simply lets existing requests drain.
+        let elapsed = now.duration_since(previous).as_secs_f64().max(0.001);
+        let target = (f64::from(SAMPLE_BLOCKS) * 0.25 / elapsed).ceil() as usize;
+        self.request_window = target.clamp(INITIAL_REQUEST_WINDOW, self.request_limit);
     }
 }
 
@@ -1037,12 +1053,19 @@ struct PeerHandler {
     incoming: bool,
     tx: PeerTx,
 
+    request_epoch: AtomicU64,
+    pex_started: AtomicBool,
+
     cancel_token: CancellationToken,
 
     client_name_and_version: String,
 }
 
 impl PeerConnectionHandler for &'_ PeerHandler {
+    fn request_epoch(&self) -> u64 {
+        self.request_epoch.load(Ordering::Relaxed)
+    }
+
     fn on_connected(&self, connection_time: Duration) {
         self.counters
             .outgoing_connections
@@ -1062,7 +1085,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             Message::Bitfield(b) => self
                 .on_bitfield(b.clone_to_owned(None))
                 .context("on_bitfield")?,
-            Message::Choke => self.on_i_am_choked(),
+            Message::Choke => self.on_i_am_choked()?,
             Message::Unchoke => self.on_i_am_unchoked(),
             Message::Interested => self.on_peer_interested(),
             Message::Piece(piece) => self
@@ -1163,19 +1186,16 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         if let Some(reqq) = hs.reqq.and_then(|reqq| usize::try_from(reqq).ok())
             && reqq > 0
         {
-            let request_window = reqq.min(self.state.max_request_window());
-            let mut flow = self.lock_flow_control("update request window");
-            if flow.request_window != request_window {
-                debug!(
-                    reqq,
-                    request_window, "updated peer request window from extended handshake"
-                );
-                flow.request_window = request_window;
-                self.notify_request_slots_changed();
-            }
+            let limit = reqq.min(self.state.max_request_window());
+            self.lock_flow_control("update request window")
+                .set_limit(limit);
+            self.notify_request_slots_changed();
         }
 
-        if !self.state.metadata.info.info().private && hs.m.ut_pex.is_some() {
+        if !self.state.metadata.info.info().private
+            && hs.m.ut_pex.is_some_and(|id| id != 0)
+            && !self.pex_started.swap(true, Ordering::Relaxed)
+        {
             spawn_with_cancel(
                 debug_span!(
                     parent: self.state.shared.span.clone(),
@@ -1235,6 +1255,22 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         &self,
         handshake: &mut ExtendedHandshake<ByteBuf>,
     ) -> anyhow::Result<()> {
+        // BEP 10 uses the announced listening port, not the ephemeral
+        // source port of this connection. Respect proxy and private sessions.
+        if self.state.metadata.info.info().private {
+            handshake.m = Default::default();
+            return Ok(());
+        }
+        if !self.incoming && !self.state.shared.connector.uses_proxy() {
+            handshake.p = self
+                .state
+                .shared
+                .session
+                .upgrade()
+                .and_then(|session| session.announce_port())
+                .filter(|&p| p != 0)
+                .map(u32::from);
+        }
         let info_bytes = &self.state.metadata.info_bytes;
         if !info_bytes.is_empty()
             && let Ok(len) = info_bytes.len().try_into()
@@ -1445,12 +1481,7 @@ impl PeerHandler {
     /// Acquire a piece for this peer: try steal (10x) → reserve → steal (3x).
     ///
     /// Returns the piece index to download, or None if no pieces are available.
-    fn acquire_next_piece(&self) -> crate::Result<Option<ValidPieceIndex>> {
-        if self.is_choked() {
-            debug!("we are choked, can't acquire piece");
-            return Ok(None);
-        }
-
+    fn acquire_next_piece(&self) -> crate::Result<Option<(ValidPieceIndex, Option<BF>)>> {
         // Steal info to process after releasing the peer lock
         let mut steal_info: Option<(SocketAddr, ValidPieceIndex)> = None;
 
@@ -1458,6 +1489,9 @@ impl PeerHandler {
             .state
             .peers
             .with_live_mut(self.addr, "acquire_next_piece", |live| {
+                if live.choked {
+                    return Ok(None);
+                }
                 let mut g = self.state.lock_write("acquire_next_piece");
 
                 let bf = &live.bitfield;
@@ -1482,19 +1516,21 @@ impl PeerHandler {
                     },
                 });
 
-                match result {
+                let next = match result {
                     AcquireResult::Reserved(piece) => {
                         trace!("reserved piece {}", piece);
-                        Ok(Some(piece))
+                        piece
                     }
                     AcquireResult::Stolen { piece, from_peer } => {
                         debug!("stole piece {} from {}", piece, from_peer);
                         // Store steal info to process after releasing peer lock to avoid deadlock
                         steal_info = Some((from_peer, piece));
-                        Ok(Some(piece))
+                        piece
                     }
-                    AcquireResult::NoneAvailable => Ok(None),
-                }
+                    AcquireResult::NoneAvailable => return Ok(None),
+                };
+                live.requesting = Some(next);
+                Ok(Some((next, pieces.resume_blocks(next))))
             })
             .transpose()
             .map(|r| r.flatten());
@@ -1635,6 +1671,10 @@ impl PeerHandler {
     }
 
     async fn wait_for_request_slot(&self) {
+        // Flow: only look up and subscribe to the peer's notifier when blocked.
+        if self.can_send_request() {
+            return;
+        }
         loop {
             let Some(notify) = self.request_slots_changed() else {
                 return;
@@ -1706,7 +1746,7 @@ impl PeerHandler {
             // the check and the first poll of either future isn't lost.
             let bitfield_notify = self.on_bitfield_notify.notified();
             let new_piece_notify = self.state.new_pieces_notify.notified();
-            let next = match self.acquire_next_piece()? {
+            let (next, written) = match self.acquire_next_piece()? {
                 Some(next) => next,
                 None => {
                     debug!("no pieces to request");
@@ -1720,7 +1760,14 @@ impl PeerHandler {
                 }
             };
 
+            let epoch = self.request_epoch();
             for chunk in self.state.lengths.iter_chunk_infos(next) {
+                if written
+                    .as_ref()
+                    .is_some_and(|bits| bits[chunk.chunk_index as usize])
+                {
+                    continue;
+                }
                 let request = Request {
                     index: next.get(),
                     begin: chunk.offset,
@@ -1743,36 +1790,23 @@ impl PeerHandler {
 
                 aframe!(self.wait_for_request_slot()).await;
 
-                match self
+                // Ownership can change during any of the waits above.
+                let queued = self
                     .state
                     .peers
                     .with_live_mut(handle, "add chunk request", |live| {
-                        live.add_inflight_request(chunk)
-                    }) {
-                    Some(true) => {}
-                    Some(false) => {
-                        // This request was already in-flight for this peer for this chunk.
-                        // This might happen in theory, but not very likely.
-                        //
-                        // Example:
-                        // someone stole a piece from us, and then died, the piece became "needed" again, and we reserved it
-                        // all before the piece request was processed by us.
-                        warn!(
-                            id = self.state.shared.id,
-                            info_hash = ?self.state.shared.info_hash,
-                            addr = ?self.addr,
-                            "we already requested {:?} previously",
-                            chunk
-                        );
-                        continue;
-                    }
-                    // peer died
+                        (live.requesting == Some(next)).then(|| live.add_inflight_request(chunk))
+                    });
+                match queued {
+                    Some(Some(true)) => {}
+                    Some(Some(false)) => continue,
+                    Some(None) => break,
                     None => return Ok(()),
-                };
+                }
 
                 if self
                     .tx
-                    .send(WriterRequest::Message(Message::Request(request)))
+                    .send(WriterRequest::Request(request, epoch))
                     .is_err()
                 {
                     return Ok(());
@@ -1781,9 +1815,31 @@ impl PeerHandler {
         }
     }
 
-    fn on_i_am_choked(&self) {
-        self.lock_flow_control("i_am_choked = true").i_am_choked = true;
-        self.notify_request_slots_changed();
+    fn on_i_am_choked(&self) -> crate::Result<()> {
+        // BEP 3 peers discard outstanding requests on choke. Free the slots
+        // and make unfinished pieces available to other peers immediately.
+        let changed = self.state.peers.with_live_mut(self.addr, "choke", |live| {
+            if live.choked {
+                return false;
+            }
+            live.choked = true;
+            live.discard_choked_requests();
+            true
+        });
+        if changed != Some(true) {
+            return Ok(());
+        }
+        self.lock_flow_control("choke").last_sample = None;
+        self.request_epoch.fetch_add(1, Ordering::Relaxed);
+        let released = self
+            .state
+            .lock_write("release choked pieces")
+            .get_pieces_mut()?
+            .release_pieces_owned_by(self.addr);
+        if released > 0 {
+            self.state.new_pieces_notify.notify_waiters();
+        }
+        Ok(())
     }
 
     fn on_peer_interested(&self) {
@@ -1793,8 +1849,12 @@ impl PeerHandler {
 
     fn on_i_am_unchoked(&self) {
         trace!("we are unchoked");
-        self.lock_flow_control("i_am_choked = false").i_am_choked = false;
-        self.notify_request_slots_changed();
+        self.state
+            .peers
+            .with_live_mut(self.addr, "unchoke", |live| {
+                live.choked = false;
+                live.request_slots_changed().notify_waiters();
+            });
     }
 
     async fn on_received_piece(&self, piece: Piece<ByteBuf<'_>>) -> anyhow::Result<()> {
@@ -1818,7 +1878,7 @@ impl PeerHandler {
         self.counters
             .fetched_bytes
             .fetch_add(piece.len() as u64, Ordering::Relaxed);
-        self.counters.fetched_chunks.fetch_add(1, Ordering::Relaxed);
+        let chunks = self.counters.fetched_chunks.fetch_add(1, Ordering::Relaxed);
 
         let should_process = self
             .state
@@ -1841,6 +1901,11 @@ impl PeerHandler {
 
         if !should_process {
             return Ok(());
+        }
+
+        if chunks.is_multiple_of(SAMPLE_BLOCKS) {
+            self.lock_flow_control("sample request window")
+                .sample(Instant::now());
         }
 
         // This one is used to calculate download speed.
@@ -1925,7 +1990,13 @@ impl PeerHandler {
                     Some(ChunkMarkingResult::Completed) => {
                         trace!("piece={} done, will write and checksum", piece.index);
                         // Remove from inflight to prevent others from stealing it during hash check.
-                        g.get_pieces_mut()?.take_inflight(chunk_info.piece_index)
+                        let pieces = g.get_pieces_mut()?;
+                        let resumed = pieces
+                            .get_inflight(chunk_info.piece_index)
+                            .is_some_and(|info| info.resumed);
+                        pieces
+                            .take_inflight(chunk_info.piece_index)
+                            .map(|elapsed| (elapsed, resumed))
                     }
                     Some(ChunkMarkingResult::PreviouslyCompleted) => {
                         // TODO: we might need to send cancellations here.
@@ -1946,7 +2017,7 @@ impl PeerHandler {
             // It shouldn't impact perf anyway, but dropping just in case.
             drop(ppl_guard);
 
-            let full_piece_download_time = match full_piece_download_time {
+            let (full_piece_download_time, resumed) = match full_piece_download_time {
                 Some(t) => t,
                 None => return Ok(()),
             };
@@ -2002,14 +2073,18 @@ impl PeerHandler {
                         id = state.shared.id,
                         info_hash = ?state.shared.info_hash,
                         ?addr,
-                        "checksum for piece={} did not validate. disconnecting peer.", index
+                        "checksum for piece={} did not validate. requeueing piece.", index
                     );
                     state
                         .lock_write("mark_piece_broken")
                         .get_pieces_mut()?
                         .mark_piece_hash_failed(chunk_info.piece_index);
                     state.new_pieces_notify.notify_waiters();
-                    anyhow::bail!("i am probably a bogus peer. dying.")
+                    // A previous owner may have supplied the bad block. Retry
+                    // the whole piece before attributing corruption to this peer.
+                    if !resumed {
+                        anyhow::bail!("piece checksum failed")
+                    }
                 }
             };
             Ok(())
@@ -2058,8 +2133,9 @@ impl PeerHandler {
     }
 
     fn on_pex_message(&self, msg: UtPex<ByteBuf<'_>>) {
-        msg.dropped_peers()
-            .chain(msg.added_peers())
+        // A dropped address is not a new connection candidate.
+        msg.added_peers()
+            .filter(|peer| shareable_peer(self.addr, peer.addr))
             .for_each(|peer| {
                 self.state
                     .add_peer_if_not_seen(peer.addr)
@@ -2076,28 +2152,14 @@ impl PeerHandler {
             });
     }
 
-    fn is_choked(&self) -> bool {
-        self.lock_flow_control("is_choked").i_am_choked
-    }
-
-    fn requested_inflight_count(&self) -> Option<usize> {
+    fn can_send_request(&self) -> bool {
+        let window = self.lock_flow_control("can_send_request").request_window;
         self.state
             .peers
-            .with_live(self.addr, |live| live.requested_inflight_count())
-    }
-
-    fn can_send_request(&self) -> bool {
-        let (i_am_choked, request_window) = {
-            let flow = self.lock_flow_control("can_send_request");
-            (flow.i_am_choked, flow.request_window)
-        };
-
-        if i_am_choked {
-            return false;
-        }
-
-        self.requested_inflight_count()
-            .is_some_and(|requested| requested < request_window)
+            .with_live(self.addr, |live| {
+                !live.choked && live.requested_inflight_count() < window
+            })
+            .unwrap_or(false)
     }
 
     fn lock_flow_control(
@@ -2120,6 +2182,35 @@ impl PeerHandler {
     }
 }
 
+// Apply the address filter before constructing the PEX message, including
+// IPv4-mapped sockets on dual-stack listeners. Skip the recipient itself.
+fn shareable_peer(recipient: SocketAddr, candidate: SocketAddr) -> bool {
+    let source = recipient.ip().to_canonical();
+    let ip = candidate.ip().to_canonical();
+    if candidate.port() == 0
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (source == ip && recipient.port() == candidate.port())
+    {
+        return false;
+    }
+    let local = |ip: IpAddr| match ip {
+        IpAddr::V4(v) => {
+            v.is_private()
+                || v.is_link_local()
+                || (v.octets()[0] == 100 && (64..128).contains(&v.octets()[1]))
+        }
+        IpAddr::V6(v) => v.is_unique_local() || v.is_unicast_link_local(),
+    };
+    if ip.is_loopback() {
+        return source.is_loopback();
+    }
+    if matches!(ip, IpAddr::V4(v) if v.is_broadcast()) {
+        return false;
+    }
+    !local(ip) || local(source) || source.is_loopback()
+}
+
 fn format_peer_client_name(value: &ByteBuf<'_>) -> Option<String> {
     let client_name = String::from_utf8_lossy(value.as_ref()).trim().to_string();
     if client_name.is_empty() {
@@ -2127,4 +2218,50 @@ fn format_peer_client_name(value: &ByteBuf<'_>) -> Option<String> {
     }
 
     Some(client_name)
+}
+
+#[cfg(test)]
+mod flow_tests {
+    use super::*;
+
+    #[test]
+    fn pex_filters_before_sharing_addresses() {
+        let remote = "192.0.2.1:5000".parse().unwrap();
+        let local = "10.0.0.1:5000".parse().unwrap();
+        assert!(shareable_peer(remote, "192.0.2.2:5000".parse().unwrap()));
+        assert!(shareable_peer(local, "10.0.0.2:5000".parse().unwrap()));
+        for addr in [
+            "192.0.2.1:5000",
+            "127.0.0.1:6000",
+            "10.0.0.1:5000",
+            "100.64.1.1:5000",
+            "[::ffff:192.168.1.5]:5000",
+            "[fe80::2]:5000",
+            "[fd00::1]:5000",
+            "[::1]:5000",
+            "192.0.2.2:0",
+        ] {
+            assert!(!shareable_peer(remote, addr.parse().unwrap()), "{addr}");
+        }
+    }
+
+    #[test]
+    fn request_window_tracks_capacity_and_delivery_rate() {
+        let mut flow = PeerFlowControl::new(1024);
+        let start = Instant::now();
+        flow.sample(start);
+        flow.sample(start + Duration::from_millis(1));
+        assert_eq!(flow.request_window, 500);
+        flow.set_limit(900);
+        flow.sample(start);
+        flow.sample(start + Duration::from_millis(10));
+        assert_eq!(flow.request_window, 900);
+        flow.sample(start + Duration::from_millis(60));
+        assert_eq!(flow.request_window, 640);
+        flow.sample(start + Duration::from_secs(2));
+        assert_eq!(flow.request_window, 500);
+        flow.set_limit(16);
+        assert_eq!(flow.request_window, 16);
+        assert_eq!(PeerFlowControl::new(128).request_window, 128);
+    }
 }

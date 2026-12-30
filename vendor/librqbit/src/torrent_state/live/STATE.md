@@ -17,6 +17,7 @@ pub struct PieceTracker {
 pub struct InflightPiece {
     pub peer: PeerHandle,     // Which peer "owns" this piece
     pub started: Instant,     // When download started (for steal threshold)
+    pub resumed: bool,        // Some blocks predate this reservation
 }
 ```
 
@@ -25,7 +26,7 @@ Key methods that maintain invariants:
 - `take_inflight()` - Remove from inflight (before hash check)
 - `mark_piece_hash_ok()` - Mark as completed after hash verification
 - `mark_piece_hash_failed()` - Requeue after hash failure
-- `release_pieces_owned_by()` - Release all pieces owned by a dead peer
+- `release_pieces_owned_by()` - Release reservations after a choke or disconnect
 
 ### 2. `ChunkTracker` (in `chunk_tracker.rs`)
 
@@ -118,29 +119,24 @@ Caller then:
 5. Calls `peers.on_steal(from_peer, to_peer, piece)`:
    - Sends Cancel messages to victim peer
    - Removes chunks from victim's `inflight_requests`
-6. Stealer requests chunks:
+6. The new owner requests only missing chunks.
    - Inserts into own `inflight_requests`
    - Sends Request messages
 
 **Note:** Stealing does NOT call `reserve_needed_piece()` because the piece is already in `inflight`, not in `queue_pieces`.
 
-### Peer Death Flow
+### Choke and Disconnect Recovery
 
 ```
-IN_FLIGHT → QUEUED (for pieces owned by dead peer)
+IN_FLIGHT → QUEUED (for selected, unfinished pieces)
 ```
 
-1. `on_peer_died()`:
-   - Takes `LivePeerState` (consumes it)
-   - Calls `PieceTracker::release_pieces_owned_by(peer_addr)`
-
-2. `release_pieces_owned_by()`:
-   - Removes all entries from `inflight` where `peer == dead_peer_addr`
-   - For each removed piece, calls `chunks.mark_piece_broken_if_not_have(piece)`
-   - This sets `queue_pieces[p] = true` and clears `chunk_status` for piece
-   - Returns count of released pieces
-
-This maintains the invariant: pieces transition cleanly from IN_FLIGHT → QUEUED.
+A choke invalidates outstanding requests and advances the connection’s
+request epoch so the writer skips any old requests still queued. Disconnects
+drop the entire peer connection. Both paths release the peer’s reservations
+and wake other peers. The next owner reads a snapshot of the written blocks
+under the reservation lock and requests only missing blocks. These blocks
+remain unverified until the entire piece passes its hash check.
 
 ### Checksum Failure Flow
 
@@ -151,6 +147,8 @@ IN_FLIGHT → QUEUED
 1. All chunks received, hash verification fails
 2. `PieceTracker::take_inflight(piece)` → removes from `inflight`
 3. `PieceTracker::mark_piece_hash_failed(piece)` → calls `mark_piece_broken_if_not_have(piece)` → sets `queue_pieces[p] = true`
+
+A checksum failure clears all written block flags for the piece. When the piece was resumed, Flow retries from scratch because the final peer may have supplied only part of the data.
 
 ### Pause Flow
 

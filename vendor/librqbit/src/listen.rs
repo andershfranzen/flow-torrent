@@ -190,6 +190,8 @@ impl Accept for TcpListener {
         ),
     )> {
         let (stream, addr) = self.accept().await.context("error accepting TCP")?;
+        // Flow: send small request batches promptly, even with an ACK pending.
+        let _ = stream.set_nodelay(true);
         let (read, write) = stream.into_split();
         Ok((addr, (read, write)))
     }

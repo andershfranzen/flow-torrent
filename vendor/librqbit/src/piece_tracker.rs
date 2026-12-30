@@ -21,7 +21,7 @@ use peer_binary_protocol::Piece;
 use crate::{
     chunk_tracker::{ChunkMarkingResult, ChunkTracker},
     file_info::FileInfo,
-    type_aliases::{FileInfos, FilePriorities, PeerHandle},
+    type_aliases::{BF, FileInfos, FilePriorities, PeerHandle},
 };
 
 /// Tracks a piece currently being downloaded.
@@ -29,6 +29,7 @@ use crate::{
 pub struct InflightPiece {
     pub peer: PeerHandle,
     pub started: Instant,
+    pub resumed: bool,
 }
 
 /// Result of attempting to acquire a piece.
@@ -167,6 +168,7 @@ impl PieceTracker {
             InflightPiece {
                 peer,
                 started: Instant::now(),
+                resumed: false,
             },
         );
         AcquireResult::Reserved(piece)
@@ -186,16 +188,16 @@ impl PieceTracker {
         let my_avg = req.peer_avg_time?;
         let min_elapsed = Duration::from_secs_f64(my_avg.as_secs_f64() * threshold);
 
-        // Find the slowest piece from another peer that exceeds threshold
-        // and that the stealing peer actually has (can download)
-        let (piece, old_peer, _) = self
+        // Flow: sample the clock once for all peers under the torrent lock.
+        // Only consult the requesting peer's bitfield for overdue pieces.
+        let cutoff = Instant::now().checked_sub(min_elapsed)?;
+        let (&piece, old) = self
             .inflight
             .iter()
-            .filter(|(_, info)| info.peer != req.peer)
+            .filter(|(_, info)| info.started <= cutoff && info.peer != req.peer)
             .filter(|(p, _)| (req.peer_has_piece)(**p))
-            .map(|(p, info)| (*p, info.peer, info.started.elapsed()))
-            .filter(|(_, _, elapsed)| *elapsed >= min_elapsed)
-            .max_by_key(|(_, _, elapsed)| *elapsed)?;
+            .min_by_key(|(_, info)| info.started)?;
+        let old_peer = old.peer;
 
         // Check can_steal (e.g., per_piece_lock)
         if !(req.can_steal)(piece) {
@@ -211,6 +213,17 @@ impl PieceTracker {
             piece,
             from_peer: old_peer,
         })
+    }
+
+    // Only copy the block map for partially written pieces. The caller
+    // snapshots it while holding the same lock as the reservation.
+    pub(crate) fn resume_blocks(&mut self, piece: ValidPieceIndex) -> Option<BF> {
+        let written = self.chunks.written_blocks(piece);
+        if !written.any() {
+            return None;
+        }
+        self.inflight.get_mut(&piece)?.resumed = true;
+        Some(written.to_bitvec().into_boxed_bitslice())
     }
 
     // === PIECE COMPLETION ===
@@ -235,25 +248,20 @@ impl PieceTracker {
         self.chunks.mark_piece_broken_if_not_have(piece);
     }
 
-    /// Release all pieces owned by a peer (on peer death).
+    /// Release all pieces owned by a peer on choke or disconnect.
     ///
     /// Moves all pieces owned by the peer from IN_FLIGHT back to QUEUED.
     /// Returns the number of pieces released.
     pub fn release_pieces_owned_by(&mut self, peer: PeerHandle) -> usize {
-        // Collect pieces to release (can't modify while iterating)
-        let pieces_to_release: Vec<_> = self
-            .inflight
-            .iter()
-            .filter(|(_, info)| info.peer == peer)
-            .map(|(p, _)| *p)
-            .collect();
-
-        let count = pieces_to_release.len();
-        for piece in pieces_to_release {
-            self.inflight.remove(&piece);
-            self.chunks.mark_piece_broken_if_not_have(piece);
-        }
-        count
+        let before = self.inflight.len();
+        self.inflight.retain(|piece, info| {
+            if info.peer != peer {
+                return true;
+            }
+            self.chunks.requeue_partial(*piece);
+            false
+        });
+        before - self.inflight.len()
     }
 
     // === QUERIES ===
@@ -436,6 +444,33 @@ mod tests {
                 }
                 assert!(matches!(acquire(available), AcquireResult::NoneAvailable));
             }
+        }
+    }
+
+    #[test]
+    fn queued_reservations_skip_completed_prefix_and_stop_at_first_match() {
+        let mut chunks = make_test_chunk_tracker(4096);
+        for id in 0..4000 {
+            let piece = chunks.get_lengths().validate_piece_index(id).unwrap();
+            chunks.mark_piece_downloaded(piece);
+        }
+        let mut tracker = PieceTracker::new(chunks);
+        let file_infos = make_test_file_infos(4096);
+        let file_priorities = make_default_file_priorities(&file_infos);
+        for expected in [4095, 4000, 4001] {
+            let result = tracker.acquire_piece(AcquireRequest {
+                peer: peer(1),
+                peer_avg_time: None,
+                priority_pieces: std::iter::empty(),
+                file_priorities: &file_priorities,
+                file_infos: &file_infos,
+                peer_has_piece: |piece| {
+                    assert_eq!(piece.get(), expected);
+                    true
+                },
+                can_steal: |_| false,
+            });
+            assert!(matches!(result, AcquireResult::Reserved(p) if p.get() == expected));
         }
     }
 

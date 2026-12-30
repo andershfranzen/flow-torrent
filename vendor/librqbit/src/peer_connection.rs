@@ -14,7 +14,7 @@ use librqbit_core::{
 };
 use parking_lot::RwLock;
 use peer_binary_protocol::{
-    Handshake, MAX_MSG_LEN, Message,
+    Handshake, MAX_MSG_LEN, Message, Request,
     extended::{
         ExtendedMessage, PeerExtendedMessageIds, handshake::ExtendedHandshake,
         ut_metadata::UtMetadata, ut_pex::UtPex,
@@ -34,6 +34,9 @@ use crate::{
 };
 
 pub trait PeerConnectionHandler {
+    fn request_epoch(&self) -> u64 {
+        0
+    }
     fn on_connected(&self, _connection_time: Duration) {}
     fn should_send_bitfield(&self) -> bool;
     fn serialize_bitfield_message_to_buf(&self, buf: &mut [u8]) -> anyhow::Result<usize>;
@@ -60,6 +63,7 @@ pub trait PeerConnectionHandler {
 #[derive(Debug)]
 pub enum WriterRequest {
     Message(Message<'static>),
+    Request(Request, u64),
     UtMetadata(UtMetadata<ByteBufOwned>),
     UtPex(UtPex<ByteBufOwned>),
     ReadChunkRequest(ChunkInfo),
@@ -349,9 +353,13 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             trace!("sent unchoke");
 
             let mut broadcast_closed = false;
+            let mut pending = None;
 
             loop {
                 let req = loop {
+                    if let Some(req) = pending.take() {
+                        break req;
+                    }
                     break tokio::select! {
                         r = have_broadcast.recv(), if !broadcast_closed => match r {
                             Ok(id) => {
@@ -378,7 +386,8 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                     };
                 };
 
-                tokio::task::yield_now().await;
+                // Flow: use Tokio's cooperative budget instead of rescheduling every frame.
+                tokio::task::consume_budget().await;
 
                 let mut uploaded_add = None;
 
@@ -392,6 +401,31 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 };
 
                 let len = match req {
+                    WriterRequest::Request(request, epoch) => {
+                        // A choke invalidates requests still waiting in the writer queue,
+                        // even if the peer has already unchoked us again.
+                        if epoch != self.handler.request_epoch() {
+                            continue;
+                        }
+                        // Flow: pack already queued 17-byte requests into one small write.
+                        // Never wait to fill a batch or reorder a cancel/control message.
+                        let mut len =
+                            Message::Request(request).serialize(&mut *write_buf, ext_msg_ids)?;
+                        for _ in 1..64 {
+                            match outgoing_chan.try_recv() {
+                                Ok(WriterRequest::Request(req, id)) if id == epoch => {
+                                    len += Message::Request(req)
+                                        .serialize(&mut write_buf[len..], ext_msg_ids)?;
+                                }
+                                Ok(other) => {
+                                    pending = Some(other);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        len
+                    }
                     WriterRequest::Message(msg) => msg.serialize(&mut *write_buf, ext_msg_ids)?,
                     WriterRequest::UtMetadata(utm) => {
                         Message::Extended(ExtendedMessage::UtMetadata(utm.as_borrowed()))
@@ -480,7 +514,8 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 let message = read_buf.read_message(&mut read, rwtimeout).await?;
                 trace!("received: {:?}", &message);
 
-                tokio::task::yield_now().await;
+                // Flow: use Tokio's cooperative budget instead of rescheduling every frame.
+                tokio::task::consume_budget().await;
 
                 if let Message::Extended(ExtendedMessage::Handshake(h)) = &message {
                     *extended_handshake_ref.write() = Some(h.peer_extended_messages());

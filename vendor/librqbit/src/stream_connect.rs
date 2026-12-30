@@ -205,6 +205,10 @@ impl StreamConnector {
         .await
     }
 
+    pub(crate) fn uses_proxy(&self) -> bool {
+        self.proxy_config.is_some()
+    }
+
     pub fn stats(&self) -> &ConnectStatsAtomic {
         &self.stats
     }
@@ -239,13 +243,15 @@ impl StreamConnector {
             ));
         }
 
-        // Try to connect over TCP first. If in 1 second we haven't connected, try uTP also (if configured).
+        // Give TCP a head start, then race it against uTP when configured.
         // Whoever connects first wins.
         let tcp_connect = async {
             if !self.enable_tcp {
                 return Ok(None);
             }
             let conn = self.tcp_connect(addr).await?;
+            // Flow: send small request batches promptly, even with an ACK pending.
+            let _ = conn.set_nodelay(true);
             debug!(?addr, "connected over TCP");
             Ok::<_, librqbit_dualstack_sockets::Error>(Some(conn))
         };
@@ -260,10 +266,10 @@ impl StreamConnector {
 
             // Give TCP priority as it's more mature and simpler.
             if self.enable_tcp {
-                // wait until either 1 second has passed or TCP failed.
+                // Keep the fallback responsive when a firewall silently drops TCP.
                 tokio::select! {
                     _ = tcp_failed_notify.notified() => {},
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(300)) => {}
                 }
             }
 
@@ -300,11 +306,11 @@ impl StreamConnector {
                         },
                         Ok(None) => {
                             tcp_err = Some(None);
-                            tcp_failed_notify.notify_waiters();
+                            tcp_failed_notify.notify_one();
                         }
                         Err(e) => {
                             tcp_err = Some(Some(e));
-                            tcp_failed_notify.notify_waiters();
+                            tcp_failed_notify.notify_one();
                         }
                     }
                 },

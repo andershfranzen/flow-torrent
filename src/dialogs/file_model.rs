@@ -115,9 +115,13 @@ fn file_selection() {
     assert!(model.imp().items.borrow().is_empty());
 
     let panel = panel(true, 0);
-    let list = FileList::new(&panel, vec![0, 7, 23, 1 << 44], Some(&[3, 0, 3, 4]), |i| {
-        i.to_string()
-    });
+    let list = FileList::new(
+        &panel,
+        vec![0, 7, 23, 1 << 44],
+        Some(&[3, 0, 3, 4]),
+        |i| i.to_string(),
+        None,
+    );
     let add = Button::new();
     list.bind_total(&add);
     let selection = &list.selection;

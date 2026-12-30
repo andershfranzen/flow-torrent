@@ -256,6 +256,8 @@ pub(crate) struct LivePeerState {
     pub client_name: Option<String>,
 
     pub peer_interested: bool,
+    pub incoming: bool,
+    pub choked: bool,
 
     // This is used to track the pieces the peer has.
     pub bitfield: BF,
@@ -268,6 +270,8 @@ pub(crate) struct LivePeerState {
 
     // When the peer sends us data this is used to track if we asked for it.
     inflight_requests: HashSet<InflightRequest>,
+    // Invalidate a partially queued piece when it is stolen or released.
+    pub requesting: Option<ValidPieceIndex>,
 
     // Per connection. Late responses to cancelled requests don't count.
     pub received_requested_chunk: bool,
@@ -286,20 +290,18 @@ pub(crate) struct LivePeerState {
 }
 
 impl LivePeerState {
-    pub fn new(
-        peer_id: Id20,
-        tx: PeerTx,
-        initial_interested: bool,
-        connection_kind: ConnectionKind,
-    ) -> Self {
+    pub fn new(peer_id: Id20, tx: PeerTx, incoming: bool, connection_kind: ConnectionKind) -> Self {
         LivePeerState {
             peer_id,
             client_name: None,
-            peer_interested: initial_interested,
+            peer_interested: incoming,
+            incoming,
+            choked: true,
             bitfield: BF::default(),
             seeder: false,
             inflight_requests: Default::default(),
             received_requested_chunk: false,
+            requesting: None,
             late_cancelled_request_tolerance: 0,
             request_slots_changed: Default::default(),
             tx,
@@ -340,7 +342,19 @@ impl LivePeerState {
         }
     }
 
+    pub fn discard_choked_requests(&mut self) {
+        self.requesting = None;
+        self.late_cancelled_request_tolerance = self
+            .late_cancelled_request_tolerance
+            .saturating_add(self.inflight_requests.len() as u32);
+        self.inflight_requests.clear();
+        self.request_slots_changed.notify_waiters();
+    }
+
     pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) {
+        if self.requesting == Some(piece) {
+            self.requesting = None;
+        }
         let tx = &self.tx;
         let late_cancelled_request_tolerance = &mut self.late_cancelled_request_tolerance;
         let before = self.inflight_requests.len();
@@ -351,7 +365,8 @@ impl LivePeerState {
                     begin: req.offset,
                     length: req.size,
                 })));
-                *late_cancelled_request_tolerance += 1;
+                *late_cancelled_request_tolerance =
+                    late_cancelled_request_tolerance.saturating_add(1);
                 false
             } else {
                 true

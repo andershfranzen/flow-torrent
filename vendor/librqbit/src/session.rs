@@ -973,6 +973,14 @@ impl Session {
             .await
             .with_context(|| format!("torrent {id} is not live, ignoring connection"))?;
 
+        // Flow: count only validated inbound handshakes for a live torrent.
+        match kind {
+            ConnectionKind::Tcp => &self.stats.counters.incoming_tcp,
+            ConnectionKind::Utp => &self.stats.counters.incoming_utp,
+            ConnectionKind::Socks => unreachable!("SOCKS is outgoing only"),
+        }
+        .fetch_add(1, Ordering::Relaxed);
+
         Ok((
             live,
             CheckedIncomingConnection {
@@ -1423,6 +1431,7 @@ impl Session {
             ));
             let handle = Arc::new(ManagedTorrent {
                 locked: RwLock::new(ManagedTorrentLocked {
+                    extra_tracker: None,
                     paused: opts.paused,
                     state: ManagedTorrentState::Initializing(initializing),
                     only_files,
@@ -1595,19 +1604,10 @@ impl Session {
             trackers.extend(self.trackers.iter().cloned());
         }
 
-        let tracker_rx_stats = PeerRxTorrentInfo {
+        let tracker_rx = self.tracker_rx(
             info_hash,
-            session: self.clone(),
-        };
-        let tracker_rx = TrackerComms::start(
-            info_hash,
-            self.peer_id,
             trackers.into_iter().collect(),
-            Box::new(tracker_rx_stats),
             force_tracker_interval,
-            self.announce_port().unwrap_or(4240),
-            self.reqwest_client.clone(),
-            self.udp_tracker_client.clone(),
         );
 
         let initial_peers_rx = if initial_peers.is_empty() {
@@ -1621,6 +1621,36 @@ impl Session {
                 initial_peers_rx,
             ),
             lsd_rx,
+        )
+    }
+
+    pub(crate) fn trackers_enabled(&self) -> bool {
+        !self.disable_trackers
+    }
+
+    // Flow: a supplemental tracker reuses the session's interface, peer ID,
+    // announce port and retry policy without restarting DHT or existing peers.
+    pub(crate) fn tracker_rx(
+        self: &Arc<Self>,
+        info_hash: Id20,
+        trackers: HashSet<url::Url>,
+        interval: Option<Duration>,
+    ) -> Option<PeerStream> {
+        if self.disable_trackers {
+            return None;
+        }
+        TrackerComms::start(
+            info_hash,
+            self.peer_id,
+            trackers,
+            Box::new(PeerRxTorrentInfo {
+                info_hash,
+                session: self.clone(),
+            }),
+            interval,
+            self.announce_port().unwrap_or(4240),
+            self.reqwest_client.clone(),
+            self.udp_tracker_client.clone(),
         )
     }
 
@@ -1678,7 +1708,10 @@ impl Session {
         for group in handles.chunks(CHECKPOINT) {
             changed.clear();
             let result = group.iter().try_for_each(|handle| {
-                if handle.is_paused() != paused {
+                // An errored job can be retried even when its saved pause flag is false.
+                let can_resume = handle.is_paused()
+                    || handle.with_state(|s| matches!(s, ManagedTorrentState::Error(_)));
+                if can_resume != paused {
                     if paused {
                         handle.pause()?;
                     } else {

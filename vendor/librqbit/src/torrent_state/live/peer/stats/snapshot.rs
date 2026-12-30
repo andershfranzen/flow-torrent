@@ -29,6 +29,10 @@ pub struct PeerStats {
     pub state: &'static str,
     pub conn_kind: Option<ConnectionKind>,
     pub client_name: Option<String>,
+    pub incoming: bool,
+    pub seeder: bool,
+    pub choked: bool,
+    pub pending_requests: usize,
 }
 
 impl From<&super::atomic::PeerCountersAtomic> for PeerCounters {
@@ -57,17 +61,16 @@ impl From<&super::atomic::PeerCountersAtomic> for PeerCounters {
 impl From<&Peer> for PeerStats {
     fn from(peer: &Peer) -> Self {
         let state = peer.get_state();
+        let live = peer.get_live();
         Self {
             counters: peer.stats.counters.as_ref().into(),
             state: state.name(),
-            conn_kind: match state {
-                PeerState::Live(l) => Some(l.connection_kind),
-                _ => None,
-            },
-            client_name: match state {
-                PeerState::Live(l) => l.client_name.clone(),
-                _ => None,
-            },
+            conn_kind: live.map(|l| l.connection_kind),
+            client_name: live.and_then(|l| l.client_name.clone()),
+            incoming: live.is_some_and(|l| l.incoming),
+            seeder: live.is_some_and(|l| l.seeder),
+            choked: live.is_some_and(|l| l.choked),
+            pending_requests: live.map_or(0, |l| l.requested_inflight_count()),
         }
     }
 }

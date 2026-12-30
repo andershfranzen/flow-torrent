@@ -242,14 +242,27 @@ impl ChunkTracker {
             .iter()
             .filter_map(|p| Some((*p, file_infos.get(*p)?)))
             .filter(|(id, f)| self.per_file_bytes[*id] != f.len)
-            .flat_map(|(_id, f)| f.iter_piece_priorities())
-            .filter(|id| self.queue_pieces[*id])
+            // Flow: skip runs of completed or reserved pieces in the queue bitfield.
+            .flat_map(|(_, f)| f.queued_pieces(&self.queue_pieces))
             .filter_map(|id| id.try_into().ok())
             .filter_map(|id| self.lengths.validate_piece_index(id))
     }
 
     pub(crate) fn is_piece_have(&self, id: ValidPieceIndex) -> bool {
         self.have.as_slice()[id.get() as usize]
+    }
+
+    // A disconnected or choked peer may have sent part of a piece. Retain
+    // those blocks in memory until the entire piece is checked or invalidated.
+    pub(crate) fn requeue_partial(&mut self, index: ValidPieceIndex) {
+        let i = index.get_usize();
+        if self.selected[i] && !self.have.as_slice()[i] {
+            self.queue_pieces.set(i, true);
+        }
+    }
+
+    pub(crate) fn written_blocks(&self, index: ValidPieceIndex) -> &BS {
+        &self.chunk_status[self.lengths.chunk_range(index)]
     }
 
     pub fn mark_piece_broken_if_not_have(&mut self, index: ValidPieceIndex) {

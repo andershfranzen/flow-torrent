@@ -15,6 +15,9 @@ pub mod snapshot;
 gen_stats!(SessionCountersAtomic SessionCountersSnapshot, [
     fetched_bytes u64,
     uploaded_bytes u64,
+    // Flow: inbound BitTorrent handshakes since session startup.
+    incoming_tcp u64,
+    incoming_utp u64,
     blocked_incoming u64,
     blocked_outgoing u64
 ], []);

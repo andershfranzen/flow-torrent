@@ -468,7 +468,7 @@ pub fn transfer_menu(a: &Ui, h: &Job) -> gtk::MenuButton {
     menu
 }
 
-fn transfer_popover(a: &Ui, h: &Job) -> gtk::Popover {
+pub(super) fn transfer_popover(a: &Ui, h: &Job) -> gtk::Popover {
     let pop = gtk::Popover::new();
     pop.set_has_arrow(false);
     pop.set_halign(gtk::Align::End);
@@ -510,6 +510,8 @@ fn transfer_popover(a: &Ui, h: &Job) -> gtk::Popover {
             .contains(&job.info_hash().as_string());
         let (text, icon) = if queued {
             ("Leave queue", "media-playback-stop-symbolic")
+        } else if job.with_state(|s| matches!(s, librqbit::ManagedTorrentState::Error(_))) {
+            ("Retry", "view-refresh-symbolic")
         } else if job.is_paused() {
             ("Resume", "media-playback-start-symbolic")
         } else {
@@ -565,6 +567,7 @@ pub fn pages(p: &Panel, titles: &[&str]) -> gtk::Stack {
     let stack = gtk::Stack::builder()
         .transition_type(gtk::StackTransitionType::Crossfade)
         .transition_duration(160)
+        .vhomogeneous(false)
         .vexpand(true)
         .build();
     let tabs = panel(false, 3);
@@ -609,6 +612,7 @@ pub fn pages(p: &Panel, titles: &[&str]) -> gtk::Stack {
     p.append(&tabs);
     let viewport = scroll(&stack);
     viewport.add_css_class("pages");
+    viewport.set_min_content_height(128);
     stack.connect_visible_child_notify({
         let weak = viewport.downgrade();
         move |_| {

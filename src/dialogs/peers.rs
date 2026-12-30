@@ -1,4 +1,93 @@
 use super::*;
+use std::time::Instant;
+
+pub(super) fn peer_page(page: &Panel) -> impl Fn(&Job) + Clone + use<> {
+    let summary = label("", "dim");
+    page.append(&summary);
+    let list = Rc::new(PeerList::new(page));
+    let samples = Rc::new(RefCell::new(HashMap::new()));
+    move |job: &Job| {
+        let live = job.live();
+        let downloading = live
+            .as_ref()
+            .and_then(|l| l.get_hns())
+            .is_some_and(|n| !n.finished());
+        let peers = live
+            .map(|live| live.per_peer_stats_snapshot(Default::default()).peers)
+            .unwrap_or_default();
+        let count = peers.len();
+        let text = match count {
+            0 => "No connected peers".into(),
+            1 => "1 connected peer".into(),
+            n => format!("{n} connected peers"),
+        };
+        if summary.text() != text {
+            summary.set_label(&text);
+        }
+        let mut samples = samples.borrow_mut();
+        samples.retain(|address, _| peers.contains_key(address));
+        let now = Instant::now();
+        let mut lines = Vec::with_capacity(count);
+        for (addr, peer) in peers {
+            let kind = match peer.conn_kind.map(|c| c.to_string()).as_deref() {
+                Some("tcp") => "TCP",
+                Some("uTP") => "µTP",
+                Some("socks") => "SOCKS",
+                _ => "",
+            };
+            let client = peer
+                .client_name
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let desc = if kind.is_empty() {
+                client
+            } else if client.is_empty() {
+                kind.to_owned()
+            } else {
+                format!("{kind}  ·  {client}")
+            };
+            let direction = if peer.incoming {
+                "Incoming"
+            } else {
+                "Outgoing"
+            };
+            let mut activity = direction.to_owned();
+            if peer.seeder {
+                activity.push_str("  ·  Seeder");
+            }
+            if downloading {
+                activity.push_str("  ·  ");
+                activity.push_str(&match peer.pending_requests {
+                    0 if peer.choked => "Waiting for a slot".into(),
+                    0 => "No pending requests".into(),
+                    1 => "1 pending request".into(),
+                    n => format!("{n} pending requests"),
+                });
+            }
+            let down = peer.counters.fetched_bytes;
+            let up = peer.counters.uploaded_bytes;
+            let last = samples.insert(addr.clone(), (now, down, up));
+            let rates = match last {
+                Some((then, rx, tx)) if now > then && now - then < Duration::from_secs(3) => {
+                    let elapsed = (now - then).as_secs_f64();
+                    let rate = |new: u64, old| {
+                        size((new.saturating_sub(old) as f64 / elapsed).round() as u64)
+                    };
+                    format!("↓ {}/s     ↑ {}/s", rate(down, rx), rate(up, tx))
+                }
+                _ => "Measuring speed…".into(),
+            };
+            lines.push(format!(
+                "{addr}    {desc}\n{activity}\n{rates}    ·    {} received  ·  {} sent",
+                size(down),
+                size(up)
+            ));
+        }
+        list.update(lines);
+    }
+}
 
 pub(super) struct PeerList {
     buffer: gtk::TextBuffer,

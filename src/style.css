@@ -122,3 +122,16 @@ window.flow, .flow headerbar, .flow .titlebar {
 }
 .flow switch:checked slider { background: @page; }
 .flow spinbutton text { background: transparent; color: @text; }
+
+.flow .row:focus-visible, .flow checkbutton:focus-visible, .flow switch:focus-visible {
+    outline: 2px solid @focus;
+    outline-offset: -3px;
+}
+.flow .row label, .flow .filebox label, .flow .card label, .flow textview.peers {
+    font-feature-settings: "tnum";
+}
+.flow button.danger:hover { background: alpha(@error, .15); }
+.flow button.menuitem:focus-visible, .flow .filebox listview > row:hover { background: alpha(@focus, .12); }
+.flow entry placeholder, .flow searchentry placeholder, .flow searchentry image { color: alpha(@text, .7); }
+.flow scrollbar slider { background: alpha(@text, .32); border-radius: 6px; }
+.flow scrollbar slider:hover, .flow scrollbar slider:active { background: alpha(@text, .62); }

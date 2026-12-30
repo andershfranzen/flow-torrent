@@ -22,6 +22,7 @@ pub(super) struct Row {
     bar: Meter,
     percent: Label,
     status: Label,
+    rates: Panel,
     speed: Label,
     time: Label,
     pub(super) toggle: Button,
@@ -51,8 +52,11 @@ impl Row {
         }
         self.stats
             .set_orientation(if width < 315 { Vertical } else { Horizontal });
-        self.speed.set_xalign(if width < 315 { 0. } else { 1. });
-        self.time.set_xalign(if width < 315 { 0. } else { 1. });
+        let inline = width < 315;
+        self.rates
+            .set_orientation(if inline { Horizontal } else { Vertical });
+        self.speed.set_hexpand(inline);
+        self.speed.set_xalign(if inline { 0. } else { 1. });
     }
     fn new(a: &Ui, h: &Job) -> Self {
         let base = panel(false, 15);
@@ -111,6 +115,7 @@ impl Row {
         right.set_width_request(114);
         let speed = label("", "");
         let time = label("", "dim");
+        time.set_xalign(1.);
         right.append(&speed);
         right.append(&time);
         stats.append(&right);
@@ -140,10 +145,52 @@ impl Row {
         });
         actions.append(&toggle);
         let menu = transfer_menu(a, h);
-        let right_click = gtk::GestureClick::new();
-        right_click.set_button(3);
+        let app = Rc::downgrade(a);
+        menu.connect_active_notify(move |menu| {
+            if menu.is_active()
+                && let Some(app) = app.upgrade()
+            {
+                app.select(id);
+            }
+        });
+        let keys = gtk::EventControllerKey::new();
         let target = menu.clone();
-        right_click.connect_released(move |_, _, _, _| target.popup());
+        keys.connect_key_pressed(move |keys, key, _, mods| {
+            let mods = mods & gtk::accelerator_get_default_mod_mask();
+            if ((key == gdk::Key::Menu && mods.is_empty())
+                || (key == gdk::Key::F10 && mods == gdk::ModifierType::SHIFT_MASK))
+                && keys.widget().is_some_and(|row| row.has_focus())
+            {
+                target.popup();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        base.add_controller(keys);
+        let right_click = gtk::GestureClick::new();
+        right_click.set_button(gdk::BUTTON_SECONDARY);
+        let app = Rc::downgrade(a);
+        let job = h.clone();
+        right_click.connect_released(move |gesture, _, x, y| {
+            let (Some(app), Some(row)) = (app.upgrade(), gesture.widget()) else {
+                return;
+            };
+            row.grab_focus();
+            app.select(job.id());
+            // Gesture coordinates are local to the row, not the overflow button.
+            // Keep the button's own popover and its alignment independent.
+            let pop = transfer_popover(&app, &job);
+            pop.set_parent(&row);
+            pop.set_halign(gtk::Align::Start);
+            pop.set_pointing_to(Some(&gdk::Rectangle::new(
+                x.round() as i32,
+                y.round() as i32,
+                1,
+                1,
+            )));
+            pop.connect_closed(|pop| pop.unparent());
+            pop.popup();
+        });
         base.add_controller(right_click);
         actions.append(&menu);
         let row = Self {
@@ -164,6 +211,7 @@ impl Row {
             bar,
             percent,
             status,
+            rates: right,
             speed,
             time,
             toggle,
@@ -207,6 +255,8 @@ impl Row {
         }
         if ratio > 0. && ratio < 0.001 {
             self.percent.set_label("<0.1%");
+        } else if ratio >= 0.9995 && state.done < state.total {
+            self.percent.set_label("99.9%");
         } else {
             self.percent.set_label(&format!("{:.1}%", ratio * 100.));
         }
@@ -225,7 +275,7 @@ impl Row {
                 self.sub.trigger_tooltip_query();
             }
         }
-        if state.paused {
+        if state.paused || state.error.is_some() {
             self.speed.set_label("—");
             self.time.set_label("");
         } else if state.finished {
@@ -250,6 +300,8 @@ impl Row {
                 "media-playback-stop-symbolic",
                 "Remove from queue and stay paused",
             )
+        } else if state.error.is_some() {
+            ("view-refresh-symbolic", "Retry")
         } else if state.paused {
             ("media-playback-start-symbolic", "Resume")
         } else {
